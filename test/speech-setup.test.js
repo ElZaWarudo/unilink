@@ -8,7 +8,7 @@ test('close awaits aborted installer and retired readiness cleanup exactly once'
   const probing = new Promise(resolve => { probeEntered = resolve; });
   const installing = new Promise(resolve => { installEntered = resolve; });
   let calls = 0;
-  const setup = new SpeechSetup({ paths, available: async () => true, run: async (_command, _args, signal) => {
+  const setup = new SpeechSetup({ paths, platform: 'win32', available: async () => true, run: async (_command, _args, signal) => {
     if (++calls === 1) {
       probeEntered();
       await new Promise(resolve => { finishProbe = resolve; });
@@ -40,7 +40,7 @@ test('close awaits aborted installer and retired readiness cleanup exactly once'
 });
 test('selecting Vulkan installs native assets while preserving the ready CPU environment', async () => {
   const calls = [];
-  const setup = new SpeechSetup({ paths, available: async () => true,
+  const setup = new SpeechSetup({ paths, platform: 'win32', available: async () => true,
     run: async (_command, args) => calls.push(args),
     nativeAvailable: async () => false,
     installNativeImpl: async (selected, signal) => {
@@ -63,7 +63,7 @@ test('selecting Vulkan installs native assets while preserving the ready CPU env
 test('backend cannot change during an active installer', async () => {
   let entered;
   const started = new Promise(resolve => { entered = resolve; });
-  const setup = new SpeechSetup({ paths: { ...paths, backend: 'vulkan' }, available: async () => true,
+  const setup = new SpeechSetup({ paths: { ...paths, backend: 'vulkan' }, platform: 'win32', available: async () => true,
     run: async () => {}, installNativeImpl: async (_paths, signal) => {
       entered();
       await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Error('cancelled')), { once: true }));
@@ -145,4 +145,26 @@ test("installation deadline aborts a stalled command and permits retry", async (
   assert.equal(aborted, true);
   assert.equal((await setup.status()).state, "error");
   setup.close();
+});
+
+test("Vulkan off Windows reports a clear error at once instead of waiting for readiness", async () => {
+  const calls = [];
+  const setup = new SpeechSetup({ paths, platform: "linux", available: async () => true,
+    run: async (_command, args) => calls.push(args), nativeAvailable: async () => false,
+    installNativeImpl: async () => { calls.push("native"); } });
+  assert.equal((await setup.status()).state, "ready");
+  assert.deepEqual((await setup.status()).backends, ["cpu", "cuda"]);
+  calls.length = 0;
+  await setup.setBackend("vulkan");
+  const status = await setup.status();
+  assert.equal(status.state, "error");
+  assert.match(status.message, /solo está disponible en Windows/);
+  const started = setup.start();
+  assert.equal(started.busy, false);
+  assert.equal(started.state, "error");
+  assert.equal(setup.task, null);
+  assert.deepEqual(calls, []);
+  await setup.setBackend("cpu");
+  assert.equal((await setup.status()).state, "ready");
+  await setup.close();
 });

@@ -40,6 +40,21 @@ export function normalizeTorrentioManifestUrl(input) {
   return url.toString();
 }
 
+/** Public HTTPS origin of the tunnel in front of the room port (no path, no credentials). */
+export function normalizeRoomPublicUrl(input) {
+  const value = String(input ?? "").trim();
+  if (!value) throw new Error("Escribe la dirección pública HTTPS del túnel.");
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("La dirección pública no es válida.");
+  }
+  if (url.protocol !== "https:") throw new Error("La dirección pública debe empezar por https://.");
+  if (url.username || url.password) throw new Error("La dirección pública no puede incluir credenciales.");
+  return url.origin;
+}
+
 export function torrentioResourceUrl(manifestUrl, type, id) {
   if (!["movie", "series"].includes(type)) {
     throw new Error("Tipo de contenido no compatible.");
@@ -122,6 +137,9 @@ export class ConfigStore {
           parsed.marathonSettings,
         );
       }
+      if (parsed.roomPublicUrl) {
+        try { config.roomPublicUrl = normalizeRoomPublicUrl(parsed.roomPublicUrl); } catch { /* ignore invalid */ }
+      }
       return config;
     } catch (error) {
       if (error.code === "ENOENT") {
@@ -167,6 +185,7 @@ export class ConfigStore {
         merged.marathonSettings,
       );
     }
+    if (merged.roomPublicUrl) normalized.roomPublicUrl = normalizeRoomPublicUrl(merged.roomPublicUrl);
     await mkdir(dirname(this.path), { recursive: true });
     const temporaryPath = `${this.path}.${randomUUID()}.tmp`;
     await writeFile(

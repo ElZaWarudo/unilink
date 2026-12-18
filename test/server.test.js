@@ -34,13 +34,22 @@ async function fixture(options = {}) {
     ...serverOptions,
   });
   const baseUrl = await listen(server);
+  const cookie = await adminCookie(baseUrl, server);
   return {
     baseUrl,
     server,
     configStore,
     registry,
+    adminCookie: cookie,
+    adminFetch: (path, init = {}) => fetch(`${baseUrl}${path}`, { ...init, headers: { cookie, ...init.headers } }),
     close: () => server.shutdown(),
   };
+}
+
+async function adminCookie(baseUrl, server) {
+  const response = await fetch(`${baseUrl}/configure?key=${encodeURIComponent(server.adminKey)}`, { redirect: "manual" });
+  assert.equal(response.status, 303);
+  return response.headers.get("set-cookie").split(";")[0];
 }
 
 test('backend initialization retries transient config failures', async t => {
@@ -50,8 +59,8 @@ test('backend initialization retries transient config failures', async t => {
     return {};
   } } });
   t.after(app.close);
-  assert.equal((await fetch(`${app.baseUrl}/configure`)).status, 500);
-  assert.equal((await fetch(`${app.baseUrl}/configure`)).status, 200);
+  assert.equal((await app.adminFetch("/configure")).status, 500);
+  assert.equal((await app.adminFetch("/configure")).status, 200);
 });
 
 test('backend initialization restores partial changes before retrying', async t => {
@@ -64,10 +73,10 @@ test('backend initialization restores partial changes before retrying', async t 
       if (value === 'vulkan' && fail) { fail = false; throw Error('temporary setup failure'); }
     } } });
   t.after(app.close);
-  assert.equal((await fetch(`${app.baseUrl}/configure`)).status, 500);
+  assert.equal((await app.adminFetch("/configure")).status, 500);
   assert.equal(selected, 'cpu');
   assert.equal(setupSelected, 'cpu');
-  assert.equal((await fetch(`${app.baseUrl}/configure`)).status, 200);
+  assert.equal((await app.adminFetch("/configure")).status, 200);
   assert.equal(selected, 'vulkan');
   assert.equal(setupSelected, 'vulkan');
   assert.deepEqual(changes, ['sync:vulkan', 'setup:vulkan', 'sync:cpu', 'setup:cpu', 'sync:vulkan', 'setup:vulkan']);
@@ -110,15 +119,15 @@ test('backend initialization deduplicates active work and retries incomplete rol
       if (value === 'vulkan' && failSetup) { failSetup = false; throw Error('unavailable'); }
     } } });
   t.after(app.close);
-  const first = fetch(`${app.baseUrl}/configure`);
+  const first = app.adminFetch("/configure");
   await initializing;
   const receivedSecond = new Promise(resolve => app.server.once('request', () => setImmediate(resolve)));
-  const second = fetch(`${app.baseUrl}/configure`);
+  const second = app.adminFetch("/configure");
   await receivedSecond;
   assert.deepEqual(changes, ['sync:vulkan']);
   finish();
   assert.deepEqual((await Promise.all([first, second])).map(response => response.status), [500, 500]);
-  assert.equal((await fetch(`${app.baseUrl}/configure`)).status, 200);
+  assert.equal((await app.adminFetch("/configure")).status, 200);
   assert.deepEqual(changes, ['sync:vulkan', 'setup:vulkan', 'sync:cpu', 'setup:cpu',
     'sync:cpu', 'setup:cpu', 'sync:vulkan', 'setup:vulkan']);
 });
@@ -138,11 +147,12 @@ test("backend selection is protected, persisted, restored on failure, and applie
       status: async () => ({ state: "ready", busy: false, backend: setupSelected }) },
   });
   t.after(app.close);
-  const html = await fetch(`${app.baseUrl}/configure`).then(r => r.text());
+  const html = await app.adminFetch("/configure").then(r => r.text());
   const token = html.match(/data-speech-setup data-token="([^"]+)"/)[1];
   assert.equal(selected, "vulkan");
-  const post = (backend, headers = {}) => fetch(`${app.baseUrl}/api/speech-backend`, { method: "POST",
+  const post = (backend, headers = {}) => app.adminFetch("/api/speech-backend", { method: "POST",
     headers: { "content-type": "application/json", "x-unilink-token": token, ...headers }, body: JSON.stringify({ backend }) });
+  assert.equal((await post("cpu", { cookie: "" })).status, 403);
   assert.equal((await post("cpu", { "x-unilink-token": "wrong" })).status, 403);
   assert.equal((await post("cpu", { origin: "https://evil.example" })).status, 403);
   assert.equal((await post("unknown")).status, 400);
@@ -156,7 +166,7 @@ test("backend selection is protected, persisted, restored on failure, and applie
   assert.equal((await post("vulkan")).status, 500);
   assert.equal(selected, "cuda");
   assert.equal(setupSelected, "cuda");
-  const status = await fetch(`${app.baseUrl}/api/speech-setup`, { headers: { "x-unilink-token": token } }).then(r => r.json());
+  const status = await app.adminFetch("/api/speech-setup", { headers: { "x-unilink-token": token } }).then(r => r.json());
   assert.equal(status.requestedBackend, "cuda");
   assert.equal(status.runtime.fallbackReason, "vulkan_unavailable");
 });
@@ -171,9 +181,9 @@ test("backend changes serialize and installation blocks a backend switch", async
       backend = value;
     } } });
   t.after(app.close);
-  const html = await fetch(`${app.baseUrl}/configure`).then(r => r.text());
+  const html = await app.adminFetch("/configure").then(r => r.text());
   const token = html.match(/data-speech-setup data-token="([^"]+)"/)[1];
-  const post = value => fetch(`${app.baseUrl}/api/speech-backend`, { method: "POST",
+  const post = value => app.adminFetch("/api/speech-backend", { method: "POST",
     headers: { "x-unilink-token": token }, body: JSON.stringify({ backend: value }) });
   const first = post("vulkan");
   for (let i = 0; i < 100 && !entered; i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -249,10 +259,11 @@ test("speech installation requires the host configuration token and same origin"
     start: () => { starts++; return { state: "checking", busy: true, message: "Checking" }; },
     close: () => { closes++; },
   } });
-  const html = await (await fetch(`${app.baseUrl}/configure`)).text();
+  const html = await (await app.adminFetch("/configure")).text();
   const token = html.match(/data-speech-setup data-token="([^"]+)"/)[1];
-  const send = headers => fetch(`${app.baseUrl}/api/speech-setup`, { method: "POST", headers });
+  const send = headers => app.adminFetch("/api/speech-setup", { method: "POST", headers });
   assert.equal((await send({})).status, 403);
+  assert.equal((await send({ "x-unilink-token": token, cookie: "" })).status, 403);
   assert.equal((await send({ "x-unilink-token": token, origin: "https://foreign.example" })).status, 403);
   assert.equal(starts, 0);
   const response = await send({ "x-unilink-token": token });
@@ -277,9 +288,9 @@ test("speech setup waits for worker release and never starts after release failu
     },
   });
   t.after(app.close);
-  const html = await (await fetch(`${app.baseUrl}/configure`)).text();
+  const html = await (await app.adminFetch("/configure")).text();
   const token = html.match(/data-speech-setup data-token="([^"]+)"/)[1];
-  const post = () => fetch(`${app.baseUrl}/api/speech-setup`, {
+  const post = () => app.adminFetch("/api/speech-setup", {
     method: "POST", headers: { "x-unilink-token": token },
   });
   const waitForRelease = async count => {
@@ -341,7 +352,7 @@ test("shutdown cleanup failure is reported and can be explicitly retried", async
 test("configuration reports JSON save results and preserves the previous URL on invalid input", async (t) => {
   const app = await fixture();
   t.after(app.close);
-  const save = value => fetch(`${app.baseUrl}/configure`, { method: "POST", headers: { accept: "application/json" },
+  const save = value => app.adminFetch("/configure", { method: "POST", headers: { accept: "application/json" },
     body: new URLSearchParams({ torrentioManifestUrl: value }) });
   const valid = "https://torrentio.strem.fun/manifest.json";
   const success = await save(valid);
@@ -410,7 +421,7 @@ test("browser progress updates Stremio and rejects stale players and cross-origi
     } }, response => { response.resume(); resolve(response.statusCode); }).on("error", reject).end();
   });
   assert.equal(navigationStatus, 200);
-  const configuration = await fetch(`${app.baseUrl}/configure`);
+  const configuration = await app.adminFetch("/configure");
   assert.equal(configuration.headers.get("access-control-allow-origin"), null);
   assert.doesNotMatch(await configuration.text(), /test-private-session/);
   app.registry.activate(app.registry.addCandidate({ url: "https://example.com/next.mkv" }));
@@ -423,14 +434,17 @@ test("Stremio connection routes persist the link without exposing the session an
     ? { code: "test-code", link: "https://link.stremio.com/TEST" }
     : { authKey: "test-private-session" } }) });
   t.after(app.close);
-  const html = await fetch(`${app.baseUrl}/configure`).then(r => r.text());
+  const html = await app.adminFetch("/configure").then(r => r.text());
   const token = html.match(/data-stremio-settings data-token="([^"]+)"/)[1];
-  const post = action => fetch(`${app.baseUrl}/api/stremio/${action}`, { method: "POST", headers: { "x-unilink-token": token } });
+  const post = action => app.adminFetch(`/api/stremio/${action}`, { method: "POST", headers: { "x-unilink-token": token } });
   assert.equal((await fetch(`${app.baseUrl}/api/stremio/connect`, { method: "POST" })).status, 403);
+  assert.equal((await fetch(`${app.baseUrl}/api/stremio/connect`, { method: "POST",
+    headers: { "x-unilink-token": token } })).status, 403, "the token alone is not enough without the admin cookie");
+  assert.equal((await fetch(`${app.baseUrl}/api/stremio/status`)).status, 403);
   assert.equal((await (await post("connect")).json()).state, "pending");
   assert.deepEqual(await (await post("poll")).json(), { state: "connected" });
   assert.equal((await app.configStore.load()).stremioAuthKey, "test-private-session");
-  assert.deepEqual(await fetch(`${app.baseUrl}/api/stremio/status`).then(r => r.json()), { state: "connected" });
+  assert.deepEqual(await app.adminFetch("/api/stremio/status").then(r => r.json()), { state: "connected" });
   await post("disconnect");
   assert.equal((await app.configStore.load()).stremioAuthKey, undefined);
 });
@@ -1263,4 +1277,104 @@ test("concurrent queue refills reserve pending episodes once and undo preserves 
   const undo = await fetch(`${app.baseUrl}/api/marathon/undo`, { method: "POST", body: await sessionForm(app, {}) });
   assert.equal(undo.status, 200);
   assert.deepEqual(app.registry.marathon.items.map(item => item.id), ["b", "c", "tt123:1:4"]);
+});
+
+function requestStatus(baseUrl, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    httpRequest(`${baseUrl}/`, { path, headers }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on("error", reject).end();
+  });
+}
+
+test("a malformed request path is rejected without taking the server down", async t => {
+  const app = await fixture(); t.after(app.close);
+  assert.equal(await requestStatus(app.baseUrl, "//"), 400);
+  assert.equal((await fetch(`${app.baseUrl}/watch`)).status, 200, "the server keeps answering");
+});
+
+test("activation refuses background requests from another website", async t => {
+  const app = await fixture(); t.after(app.close);
+  for (const site of ["cross-site", "same-site"]) {
+    const id = app.registry.addCandidate({ url: "https://example.com/a.mp4" });
+    assert.equal(await requestStatus(app.baseUrl, `/activate/${id}`, { "sec-fetch-site": site }), 403, site);
+    assert.equal(app.registry.active, null, site);
+  }
+  const framed = { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe" };
+  const framedId = app.registry.addCandidate({ url: "https://example.com/a.mp4" });
+  assert.equal(await requestStatus(app.baseUrl, `/activate/${framedId}`, framed), 403, "iframe");
+  // Stremio Web opens the stream link as a top-level navigation from its own origin.
+  const stremioWeb = { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" };
+  for (const headers of [stremioWeb, { "sec-fetch-site": "none" }, { "sec-fetch-site": "same-origin" }, {}]) {
+    const id = app.registry.addCandidate({ url: "https://example.com/a.mp4" });
+    assert.equal(await requestStatus(app.baseUrl, `/activate/${id}`, headers), 303, JSON.stringify(headers));
+  }
+});
+
+test("only the add-on protocol is readable from other origins", async t => {
+  const app = await fixture({ fetchImpl: async () => new Response("#EXTM3U\n") }); t.after(app.close);
+  app.registry.activate(app.registry.addCandidate({ url: "https://example.com/a.mp4" }));
+  const status = await fetch(`${app.baseUrl}/api/status`).then(r => r.json());
+  for (const path of ["/manifest.json", "/stream/movie/tt1254207.json"]) {
+    assert.equal((await fetch(`${app.baseUrl}${path}`)).headers.get("access-control-allow-origin"), "*", path);
+    const preflight = await fetch(`${app.baseUrl}${path}`, { method: "OPTIONS" });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "*", `OPTIONS ${path}`);
+  }
+  for (const path of ["/api/status", "/media", "/player.js", "/subtitle/0.vtt", "/watch",
+    `/hls/${status.serverInstanceId}/${status.version}/master.m3u8`]) {
+    const response = await fetch(`${app.baseUrl}${path}`);
+    await response.body?.cancel();
+    assert.equal(response.headers.get("access-control-allow-origin"), null, path);
+  }
+  const preflight = await fetch(`${app.baseUrl}/api/status`, { method: "OPTIONS" });
+  assert.equal(preflight.headers.get("access-control-allow-origin"), null);
+});
+
+test("administration requires the admin key cookie, not just a loopback connection", async t => {
+  const app = await fixture(); t.after(app.close);
+  app.registry.activate(app.registry.addCandidate({ url: "https://example.com/a.mp4" }));
+  const denied = await fetch(`${app.baseUrl}/configure`);
+  assert.equal(denied.status, 403);
+  assert.match(await denied.text(), /bandeja/);
+  assert.equal((await fetch(`${app.baseUrl}/configure`, { method: "POST",
+    body: new URLSearchParams({ torrentioManifestUrl: "https://torrentio.strem.fun/manifest.json" }) })).status, 403);
+  assert.equal((await fetch(`${app.baseUrl}/configure?key=wrong`, { redirect: "manual" })).status, 403);
+  assert.equal((await fetch(`${app.baseUrl}/configure`, { headers: { cookie: "unilink_admin=forged" } })).status, 403);
+
+  const exchange = await fetch(`${app.baseUrl}/session?saved=1&key=${encodeURIComponent(app.server.adminKey)}`,
+    { redirect: "manual" });
+  assert.equal(exchange.status, 303);
+  assert.equal(exchange.headers.get("location"), "/session?saved=1");
+  const setCookie = exchange.headers.get("set-cookie");
+  assert.match(setCookie, /^unilink_admin=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=31536000$/);
+  assert.doesNotMatch(setCookie, new RegExp(app.server.adminKey));
+
+  const plainSession = await fetch(`${app.baseUrl}/session`).then(r => r.text());
+  assert.match(plainSession, /data-subtitle-settings/, "Stremio's activation landing keeps working");
+  assert.doesNotMatch(plainSession, /data-room-admin/);
+  const adminSession = await app.adminFetch("/session").then(r => r.text());
+  const token = adminSession.match(/data-room-admin data-token="([^"]+)"/)[1];
+  assert.equal((await fetch(`${app.baseUrl}/api/room`, { headers: { "x-unilink-token": token } })).status, 403);
+  assert.equal((await app.adminFetch("/api/room", { headers: { "x-unilink-token": token } })).status, 200);
+  assert.equal((await app.adminFetch("/configure")).status, 200);
+});
+
+test("shutdown does not wait forever for an open media stream", async t => {
+  const app = await fixture({ fetchImpl: async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("chunk")); },
+  }), { status: 200, headers: { "content-type": "video/mp4" } }) });
+  app.registry.activate(app.registry.addCandidate({ url: "https://example.com/a.mp4" }));
+  const media = await fetch(`${app.baseUrl}/media`);
+  const reader = media.body.getReader();
+  await reader.read();
+  let timer;
+  const result = await Promise.race([
+    app.close().then(() => "closed"),
+    new Promise(resolve => { timer = setTimeout(() => resolve("hung"), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  await reader.read().catch(() => {});
+  assert.equal(result, "closed");
 });

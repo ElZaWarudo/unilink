@@ -189,11 +189,24 @@ export class StreamRegistry {
     }
     const id = this.idFactory();
     this.candidates.set(id, structuredClone(source));
-    while (this.candidates.size > this.maxCandidates) {
-      const oldest = this.candidates.keys().next().value;
-      this.candidates.delete(oldest);
+    if (this.candidates.size > this.maxCandidates) {
+      // Browsing must not evict the sources the marathon queue (and its undo)
+      // will activate; the queue itself is small and bounded.
+      const retained = this.marathonCandidateIds();
+      for (const key of this.candidates.keys()) {
+        if (this.candidates.size <= this.maxCandidates) break;
+        if (key !== id && !retained.has(key)) this.candidates.delete(key);
+      }
     }
     return id;
+  }
+
+  marathonCandidateIds() {
+    const items = [
+      ...(this.marathon?.items ?? []),
+      ...(this.marathon?.removed ? [this.marathon.removed.item] : []),
+    ];
+    return new Set(items.flatMap((item) => item?.candidateIds ?? []));
   }
 
   getCandidate(id) {

@@ -22,23 +22,40 @@ const PREFERENCE_GROUPS = [
   ["atmos"],
 ];
 
-function sourceText(source) {
-  return [
-    source?.name,
-    source?.title,
-    source?.description,
-  ]
-    .filter(Boolean)
-    .join(" ")
+function normalizeText(value) {
+  return value
     .toLowerCase()
     .replace(/[._[\]()]+/g, " ")
     .replace(/\s+/g, " ");
 }
 
+function sourceText(source) {
+  return normalizeText(
+    [
+      source?.name,
+      source?.title,
+      source?.description,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+}
+
+// Variants are normalised like the text and matched as whole tokens: "ac3" must
+// not match inside "eac3" or "e-ac3", while "ddp5 1" or "hdr10" still match.
+const PREFERENCE_PATTERNS = PREFERENCE_GROUPS.map((variants) =>
+  variants.map((variant) => {
+    const escaped = normalizeText(variant)
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![a-z0-9])(?<![^a-z0-9][a-z]-)${escaped}(?![a-z])`);
+  }),
+);
+
 function preferenceSignature(source) {
   const text = ` ${sourceText(source)} `;
-  return PREFERENCE_GROUPS.map((variants) =>
-    variants.some((variant) => text.includes(variant)),
+  return PREFERENCE_PATTERNS.map((patterns) =>
+    patterns.some((pattern) => pattern.test(text)),
   );
 }
 

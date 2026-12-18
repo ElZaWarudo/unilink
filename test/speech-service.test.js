@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { access } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { SpeechService } from '../src/speech-service.js';
+import { access, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { SpeechService, sweepStaleSpeechDirectories } from '../src/speech-service.js';
 
 function fakeWorker() {
   const messages = [];
@@ -169,5 +170,78 @@ test('protocol failure observes a background stop rejection and a hung taskkill 
   assert.match(worker.stopError.message, /termination unconfirmed/);
   assert.equal(service.worker, worker);
   fake.child.emit('close', 0);
+  await service.close();
+});
+
+test('an unconfirmed stop stops blocking new jobs as soon as the old worker really exits', async () => {
+  const workers = [fakeWorker(), fakeWorker()]; let starts = 0;
+  workers[0].child.pid = 12345;
+  const service = new SpeechService({ paths, platform: 'win32', stopTimeoutMs: 20, sweep: () => {},
+    spawnImpl: () => workers[starts++].child, execFileImpl: (_c, _a, _o, callback) => callback(null) });
+  const worker = await service.ensureWorker();
+  await assert.rejects(service.stop(worker), /termination unconfirmed/);
+  await assert.rejects(service.ensureWorker(), /termination unconfirmed/);
+  assert.equal(starts, 1);
+  workers[0].child.emit('close', 0);
+  const next = await service.ensureWorker();
+  assert.equal(next.child, workers[1].child);
+  assert.equal(starts, 2);
+  await service.close();
+});
+
+test('a stuck cancellation re-dispatches the other still-wanted job on a fresh worker', async t => {
+  const workers = [fakeWorker(), fakeWorker()]; let starts = 0;
+  const service = new SpeechService({ paths, cancelGraceMs: 10, sweep: () => {},
+    spawnImpl: () => workers[starts++].child });
+  t.after(() => service.close());
+  const cancel = new AbortController();
+  const cancelled = service.run(input, cancel.signal);
+  const rejected = assert.rejects(cancelled, /stopped/);
+  const wanted = service.run({ ...input, start: 60 }, new AbortController().signal);
+  await sent(workers[0], 2);
+  cancel.abort();
+  await rejected;
+  await sent(workers[1], 1);
+  assert.equal(workers[1].messages[0].input.start, 60);
+  workers[1].reply({ type: 'result', id: workers[1].messages[0].id, state: 'insufficient' });
+  assert.equal((await wanted).state, 'insufficient');
+  assert.equal(starts, 2);
+});
+
+test('per-run executable paths override the configured ones without mutating them', async t => {
+  const worker = fakeWorker();
+  const shared = { ...paths };
+  const service = new SpeechService({ paths: shared, sweep: () => {}, spawnImpl: () => worker.child });
+  t.after(() => service.close());
+  const job = service.run({ ...input, ffmpeg: '/bin/ffmpeg', ffprobe: '/bin/ffprobe' }, new AbortController().signal);
+  await sent(worker, 1);
+  assert.equal(worker.messages[0].input.ffmpeg, '/bin/ffmpeg');
+  assert.equal(worker.messages[0].input.ffprobe, '/bin/ffprobe');
+  assert.deepEqual(shared, paths);
+  worker.reply({ type: 'result', id: worker.messages[0].id, state: 'insufficient' });
+  await job;
+});
+
+test('startup sweep removes only stale speech-service directories', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'unilink-sweep-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const old = Date.now() - 48 * 3600_000;
+  const stale = join(root, 'unilink-speech-service-stale');
+  const fresh = join(root, 'unilink-speech-service-fresh');
+  const other = join(root, 'other-stale');
+  for (const directory of [stale, fresh, other]) {
+    await mkdir(join(directory, 'job-1'), { recursive: true });
+    await writeFile(join(directory, 'worker.py'), '');
+  }
+  await utimes(stale, old / 1000, old / 1000);
+  await utimes(other, old / 1000, old / 1000);
+  assert.deepEqual(await sweepStaleSpeechDirectories({ root }), [stale]);
+  await assert.rejects(access(stale), { code: 'ENOENT' });
+  await access(fresh); await access(other);
+  assert.deepEqual(await sweepStaleSpeechDirectories({ root: join(root, 'missing') }), []);
+  let swept = 0;
+  const service = new SpeechService({ paths, sweep: () => { swept++; } });
+  await flush();
+  assert.equal(swept, 1);
   await service.close();
 });

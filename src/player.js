@@ -1,3 +1,13 @@
+import { cueAtTime, parseWebVtt } from "./player/captions.js";
+import { audioLanguage, audioTrackLabel, preferredAudioTrack, startAudioPlayback } from "./player/audio.js";
+import { alignedSubtitleCues, appliedSubtitleOffset, createSubtitleSyncController, createSubtitleSyncReporter, isEnglishLanguage } from "./player/subtitle-sync.js";
+import { ROOM_SYNC, createRoomSync, estimateClockOffset, expectedRoomPosition, roomCorrection } from "./player/room-sync.js";
+
+export { cueAtTime, parseWebVtt };
+export { audioTrackLabel, preferredAudioTrack, startAudioPlayback };
+export { alignedSubtitleCues, appliedSubtitleOffset, createSubtitleSyncController, createSubtitleSyncReporter, isEnglishLanguage };
+export { ROOM_SYNC, createRoomSync, estimateClockOffset, expectedRoomPosition, roomCorrection };
+
 export function createProgressReporter({ token, version, serverInstanceId, fetchImpl = fetch,
   now = Date.now, onState = () => {} }) {
   let lastAttempt = -Infinity;
@@ -30,149 +40,6 @@ export function createProgressReporter({ token, version, serverInstanceId, fetch
       return send(progress);
     },
   };
-}
-
-export function createSubtitleSyncReporter({ token, getSnapshot, fetchImpl = fetch,
-  setTimer = setTimeout, clearTimer = clearTimeout }) {
-  const clientId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  let sequence = 0, timer = null, inFlight = false, pending = null, stopped = false, rejectedContext = null;
-  let observedContext = null, generation = 0;
-  const contextKey = value => JSON.stringify([value.serverInstanceId, value.version, value.subtitleUrl]);
-  const observe = value => {
-    const key = contextKey(value);
-    if (key !== observedContext) { observedContext = key; generation++; rejectedContext = null; }
-    return { value, epoch: generation };
-  };
-  const heartbeat = () => {
-    if (stopped || !token || timer !== null) return;
-    timer = setTimer(() => { timer = null; reporter.report(); heartbeat(); }, 3000);
-  };
-  async function send({ value, epoch }) {
-    inFlight = true;
-    let delivered = false;
-    try {
-      const response = await fetchImpl("/api/subtitle-sync/playback", {
-        method: "POST", headers: { "content-type": "application/json", "x-unilink-token": token },
-        body: JSON.stringify({ ...value, clientId, sequence: ++sequence }),
-        keepalive: true, signal: AbortSignal.timeout(10000),
-      });
-      delivered = response.ok;
-      if (response.status === 409 && epoch === generation) rejectedContext = contextKey(value);
-    } catch { /* The next heartbeat retries a failed delivery. */ }
-    finally {
-      inFlight = false;
-      const next = pending; pending = null;
-      if (next && (delivered || stopped || next.epoch !== epoch)) send(next);
-    }
-  }
-  const reporter = {
-    report() {
-      if (!token || stopped) return;
-      heartbeat();
-      const value = { ...getSnapshot() };
-      const report = observe(value);
-      if (!value.subtitleUrl || contextKey(value) === rejectedContext) return;
-      if (inFlight) pending = report;
-      else send(report);
-    },
-    destroy() {
-      if (stopped) return;
-      stopped = true; clearTimer(timer); timer = null;
-      if (!token) return;
-      const value = { ...getSnapshot(), enabled: false, state: "off", automaticOffset: 0, manualBaseline: 0 };
-      const report = observe(value);
-      if (!value.subtitleUrl || contextKey(value) === rejectedContext) return;
-      if (inFlight) pending = report;
-      else send(report);
-    },
-  };
-  return reporter;
-}
-
-function timestampSeconds(value) {
-  const parts = String(value).trim().replace(",", ".").split(":");
-  if (parts.length < 2 || parts.length > 3) {
-    return Number.NaN;
-  }
-  const seconds = Number(parts.pop());
-  const minutes = Number(parts.pop());
-  const hours = parts.length ? Number(parts.pop()) : 0;
-  return hours * 3600 + minutes * 60 + seconds;
-}
-
-function cleanCueText(value) {
-  return value
-    .replace(/<[^>]*>/g, "")
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replace(/&#(\d+);/g, (_match, code) =>
-      String.fromCodePoint(Number(code)),
-    )
-    .trim();
-}
-
-export function parseWebVtt(content) {
-  const normalized = String(content ?? "")
-    .replace(/^\uFEFF/, "")
-    .replaceAll("\r\n", "\n")
-    .replaceAll("\r", "\n");
-  const cues = [];
-
-  for (const block of normalized.split(/\n{2,}/)) {
-    const lines = block.split("\n");
-    const timingIndex = lines.findIndex((line) => line.includes("-->"));
-    if (timingIndex < 0) {
-      continue;
-    }
-
-    const timing = lines[timingIndex].match(
-      /^\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s+-->\s+(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})/,
-    );
-    if (!timing) {
-      continue;
-    }
-
-    const start = timestampSeconds(timing[1]);
-    const end = timestampSeconds(timing[2]);
-    const text = cleanCueText(lines.slice(timingIndex + 1).join("\n"));
-    if (
-      Number.isFinite(start) &&
-      Number.isFinite(end) &&
-      end > start &&
-      text
-    ) {
-      cues.push({ start, end, text });
-    }
-  }
-
-  return cues.sort((left, right) => left.start - right.start);
-}
-
-export function cueAtTime(cues, currentTime, delaySeconds = 0) {
-  const delay = Number(delaySeconds);
-  const mediaTime =
-    Number(currentTime) - (Number.isFinite(delay) ? delay : 0);
-  let low = 0;
-  let high = cues.length - 1;
-  let candidate = -1;
-
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (cues[middle].start <= mediaTime) {
-      candidate = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-
-  if (candidate < 0 || mediaTime >= cues[candidate].end) {
-    return null;
-  }
-  return cues[candidate];
 }
 
 export function resumeTime(value, duration) {
@@ -255,409 +122,6 @@ const CONTROLS_HIDE_DELAY = 3000;
 const DOUBLE_TAP_DELAY = 340;
 const SEEK_STEP = 10;
 
-function audioLanguage(track) {
-  const language = track.lang || track.language || "";
-  return ({ spa: "es", eng: "en", fra: "fr", fre: "fr", ger: "de", deu: "de", ita: "it", por: "pt", jpn: "ja" })[language] || language;
-}
-
-export function audioTrackLabel(track, index) {
-  let language = audioLanguage(track);
-  if (language === "und" || language === "unknown") language = "";
-  try {
-    language = new Intl.DisplayNames(["es"], { type: "language" }).of(language);
-  } catch { /* Older TV browsers can still show the language code. */ }
-  const name = track.name || track.label || "";
-  const details = name && name !== track.lang && name !== track.language ? name : "";
-  const label = [language, details, `Pista ${index + 1}`].filter(Boolean).join(" · ");
-  return label.charAt(0).toUpperCase() + label.slice(1);
-}
-
-export function preferredAudioTrack(tracks, preference) {
-  if (!preference?.lang) return -1;
-  const exact = tracks.findIndex(track => audioLanguage(track) === audioLanguage(preference) && (track.name || track.label || "") === preference.name);
-  return exact >= 0 ? exact : tracks.findIndex(track => audioLanguage(track) === audioLanguage(preference));
-}
-
-export function startAudioPlayback({ video, select, url, onError, onRecovered = () => {}, onTrackChange = () => {}, Hls = globalThis.Hls, fetchImpl = fetch }) {
-  let hls;
-  let disposed = false;
-  let pendingError = null;
-  let recoveryAttempted = false;
-  let recoveryPosition = null;
-  let recoveryFrames = null;
-  let resumeAfterAttach = false;
-  const renderedFrames = () => {
-    try {
-      const quality = video.getVideoPlaybackQuality?.();
-      if (quality && Number.isFinite(quality.totalVideoFrames) && Number.isFinite(quality.droppedVideoFrames))
-        return Math.max(0, quality.totalVideoFrames - quality.droppedVideoFrames);
-      if (Number.isFinite(video.webkitDecodedFrameCount)) return video.webkitDecodedFrameCount;
-    } catch { /* Older TV browsers may not expose frame counters. */ }
-    return null;
-  };
-  let tracks = [];
-  let preference;
-  try { preference = JSON.parse(localStorage.getItem("unilink:audio") || "null"); } catch { /* Playback works without storage. */ }
-  let nativeTracks = [];
-  let nativeIndex = -1;
-  let nativeResume = null;
-  const controller = new AbortController();
-  const render = () => {
-    if (disposed || !select) return;
-    tracks = hls ? hls.audioTracks : nativeTracks;
-    select.replaceChildren();
-    for (const [index, track] of tracks.entries()) {
-      const option = document.createElement("option");
-      option.value = String(index);
-      option.textContent = audioTrackLabel(track, index);
-      select.append(option);
-    }
-    if (!tracks.length) {
-      const option = document.createElement("option");
-      option.textContent = "Sin pistas seleccionables";
-      select.append(option);
-    }
-    select.disabled = tracks.length < 2;
-    sync();
-  };
-  const sync = () => {
-    const index = hls ? hls.audioTrack : nativeIndex;
-    if (select && index >= 0) select.value = String(index);
-    if (!disposed && index >= 0 && tracks[index]) onTrackChange({ index, language: audioLanguage(tracks[index]) });
-  };
-  const choose = (index) => {
-    if (index < 0 || index >= tracks.length) return;
-    if (hls) hls.audioTrack = index;
-    else if (nativeIndex !== index) {
-      nativeResume = {
-        time: nativeResume?.time ?? (video.currentTime || 0),
-        playing: nativeResume?.playing || !video.paused,
-      };
-      nativeIndex = index;
-      video.src = `${url}?audio=${index}`;
-      sync();
-    }
-  };
-  const applyPreference = () => {
-    render();
-    choose(preferredAudioTrack(tracks, preference));
-    sync();
-  };
-  const change = () => {
-    const index = Number(select.value);
-    if (!Number.isInteger(index) || !tracks[index]) return;
-    choose(index);
-    preference = { lang: audioLanguage(tracks[index]), name: tracks[index].name || tracks[index].label || "" };
-    try { localStorage.setItem("unilink:audio", JSON.stringify(preference)); } catch { /* Optional preference. */ }
-  };
-  select?.addEventListener("change", change);
-  const restoreNativePosition = () => {
-    if (!nativeResume) return;
-    const { time, playing } = nativeResume;
-    nativeResume = null;
-    if (time > 0) video.currentTime = time;
-    if (playing) video.play().catch(() => onError("Pulsa Reproducir para continuar con la pista elegida."));
-  };
-  const captureRecovery = () => {
-    if (recoveryPosition !== null) return;
-    recoveryPosition = video.currentTime;
-    recoveryFrames = renderedFrames();
-    resumeAfterAttach = !video.paused;
-  };
-  const attached = () => {
-    if (disposed || recoveryPosition === null || !resumeAfterAttach) return;
-    resumeAfterAttach = false;
-    video.play().catch(error => {
-      if (!disposed && error.name !== "AbortError") onError("Pulsa Reproducir para continuar.");
-    });
-  };
-  const failRecovery = (error) => {
-    hls.stopLoad();
-    video.pause?.();
-    recoveryPosition = null;
-    resumeAfterAttach = false;
-    pendingError = error;
-    if (select) select.disabled = true;
-    onError("No se pudo reproducir con audio compatible. Comprueba que Stremio sigue abierto y actualizado, y pulsa Reintentar.");
-  };
-  const recover = (explicitResume = false) => {
-    if (disposed || !hls || !pendingError || recoveryAttempted) return;
-    const error = pendingError;
-    if (!["networkError", "mediaError"].includes(error.type)) return;
-    pendingError = null;
-    recoveryAttempted = true;
-    captureRecovery();
-    if (explicitResume === true) resumeAfterAttach = true;
-    if (error.type === "mediaError") {
-      hls.recoverMediaError();
-      hls.startLoad(recoveryPosition);
-      if (!Hls.Events.MEDIA_ATTACHED) attached();
-    }
-    else if (["manifestLoadError", "manifestLoadTimeOut", "manifestParsingError"].includes(error.details)) {
-      hls.loadSource(url);
-      hls.startLoad(recoveryPosition);
-    } else hls.startLoad(recoveryPosition);
-  };
-  const recoveredProgress = () => {
-    if (recoveryPosition === null || video.paused || video.currentTime <= recoveryPosition + 1) return;
-    if (video.videoWidth === 0) return;
-    const frames = renderedFrames();
-    if (frames !== null) {
-      if (recoveryFrames === null || frames < recoveryFrames) recoveryFrames = 0;
-      if (frames <= recoveryFrames) return;
-    }
-    recoveryPosition = null;
-    recoveryAttempted = false;
-    pendingError = null;
-    resumeAfterAttach = false;
-    render();
-    onRecovered();
-  };
-  video.addEventListener("play", recover);
-  video.addEventListener("timeupdate", recoveredProgress);
-  if (Hls?.isSupported()) {
-    hls = new Hls({ enableWorker: false, backBufferLength: 30, maxBufferLength: 20 });
-    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, applyPreference);
-    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, sync);
-    if (Hls.Events.MEDIA_ATTACHED) hls.on(Hls.Events.MEDIA_ATTACHED, attached);
-    hls.on(Hls.Events.ERROR, (_, data) => {
-      if (disposed) return;
-      // ErrorController in hls.js 1.7.2 has already reset MediaSource before
-      // this listener. The native error snapshot survives that detach/attach.
-      const resetMediaSourceFlag = 16; // hls.js 1.7.2 ErrorActionFlags.ResetMediaSource.
-      const libraryReset = data.details === "mediaSourceRequiresReset" || (data.errorAction?.flags & resetMediaSourceFlag);
-      if (libraryReset) {
-        if (recoveryAttempted) { failRecovery(data); return; }
-        captureRecovery();
-        recoveryAttempted = true;
-        pendingError = null;
-        // ErrorController stops loading after a fatal reset; restart loading
-        // at the saved position without performing a second MediaSource reset.
-        if (data.fatal) hls.startLoad(recoveryPosition);
-        return;
-      }
-      if (data.fatal && !disposed) {
-        hls.stopLoad();
-        pendingError = data;
-        if ((!video.paused || resumeAfterAttach) && !recoveryAttempted && ["networkError", "mediaError"].includes(data.type)) {
-          recover();
-          return;
-        }
-        failRecovery(data);
-      }
-    });
-    hls.loadSource(url);
-    hls.attachMedia(video);
-  } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-    video.addEventListener("loadedmetadata", restoreNativePosition);
-    fetchImpl(url.replace(/master\.m3u8$/, "audio.json"), { signal: controller.signal })
-      .then(response => {
-        if (!response.ok) throw new Error("No se pudieron obtener las pistas.");
-        return response.json();
-      })
-      .then(({ tracks: available }) => {
-        if (disposed) return;
-        nativeTracks = available;
-        render();
-        const preferred = preferredAudioTrack(tracks, preference);
-        if (tracks.length) choose(preferred >= 0 ? preferred : Math.max(0, tracks.findIndex(track => track.default)));
-        else video.src = url;
-      })
-      .catch(() => { if (!disposed) onError("No se pudieron preparar las pistas de audio. Comprueba Stremio y pulsa Reintentar."); });
-  } else {
-    onError("Este navegador no admite la reproducción con audio compatible. Usa un navegador con soporte HLS o MediaSource.");
-  }
-  return {
-    nativeError() {
-      if (!hls || disposed) return;
-      if (video.error?.code !== 3) {
-        recoveryAttempted = true;
-        failRecovery({ type: "otherError", details: "nativeMediaError" });
-        return;
-      }
-      const error = { type: "mediaError", details: "nativeMediaError" };
-      if (recoveryAttempted) { failRecovery(error); return; }
-      captureRecovery();
-      pendingError = error;
-    },
-    pause() { resumeAfterAttach = false; },
-    resume() {
-      if (recoveryPosition !== null && !pendingError) {
-        resumeAfterAttach = true;
-        return;
-      }
-      recoveryAttempted = false;
-      recover(true);
-    },
-    destroy() {
-      if (disposed) return;
-      disposed = true;
-      controller.abort();
-      hls?.destroy();
-      select?.removeEventListener("change", change);
-      video.removeEventListener("loadedmetadata", restoreNativePosition);
-      video.removeEventListener("play", recover);
-      video.removeEventListener("timeupdate", recoveredProgress);
-    },
-  };
-}
-
-export function isEnglishLanguage(language) {
-  return /^(en|eng|english)([-_].*)?$/i.test(String(language || ""));
-}
-
-export function appliedSubtitleOffset(corrections) {
-  return corrections.findLast(item =>
-    [item.start, item.end, item.offset].every(Number.isFinite) && item.end > item.start)?.offset ?? 0;
-}
-
-// Keep one reference across the track until a newer reliable match replaces it.
-// A uniform shift preserves cue gaps and avoids artificial section boundaries.
-export function alignedSubtitleCues(cues, corrections) {
-  const offset = appliedSubtitleOffset(corrections);
-  return !offset ? cues : cues.map(cue => ({ ...cue,
-    start: cue.start + offset, end: cue.end + offset,
-  }));
-}
-
-export function createSubtitleSyncController({ token, fetchImpl = fetch, onChange = () => {},
-  setTimer = setTimeout, clearTimer = clearTimeout }) {
-  const clientId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  let context = {}, enabled = false, disposed = false, contextStale = false, generation = 0;
-  let jobId = null, timer = null, busy = false, corrections = [], state = "off";
-  let stage = null, elapsedMs = 0;
-  let attempted = new Map(), failures = 0, requestSequence = 0, position = 0, duration = 0, pendingBucket = null;
-  const headers = { "content-type": "application/json", "x-unilink-token": token };
-  const eligible = () => context.captions && isEnglishLanguage(context.subtitleLanguage) &&
-    Number.isInteger(context.audioIndex) && context.audioIndex >= 0 &&
-    (!context.audioLanguage || /^(und|unknown)$/i.test(context.audioLanguage) || isEnglishLanguage(context.audioLanguage));
-  const emit = (next, progress = {}) => {
-    state = next;
-    stage = next === "working" ? progress.stage || null : null;
-    elapsedMs = next === "working" && Number.isFinite(progress.elapsedMs) ? Math.max(0, progress.elapsedMs) : 0;
-    onChange({ state, stage, elapsedMs, enabled, eligible: Boolean(eligible()), corrections });
-  };
-  const cancelJob = id => {
-    if (id) fetchImpl(`/api/subtitle-sync?job=${encodeURIComponent(id)}`, { method: "DELETE", headers }).catch(() => {});
-  };
-  const cancel = () => {
-    if (pendingBucket !== null) attempted.delete(pendingBucket);
-    pendingBucket = null;
-    generation++; clearTimer(timer); timer = null; busy = false;
-    cancelJob(jobId); jobId = null;
-  };
-  async function request(path, options = {}) {
-    const response = await fetchImpl(path, { ...options, headers, signal: AbortSignal.timeout(15000) });
-    const payload = await response.json();
-    if (!response.ok && !["unavailable", "busy", "stale", "error", "insufficient"].includes(payload.state))
-      throw new Error("Subtitle synchronization failed");
-    return payload;
-  }
-  const retry = (next, epoch) => {
-    if (pendingBucket !== null) attempted.delete(pendingBucket);
-    pendingBucket = null;
-    cancelJob(jobId); jobId = null;
-    emit(next);
-    const delay = Math.min(30000, (next === "busy" ? 10000 : 2000) * 2 ** Math.min(failures++, 4));
-    timer = setTimer(() => {
-      if (epoch !== generation || disposed || !enabled) return;
-      timer = null;
-      checkCapability(epoch);
-    }, delay);
-  };
-  async function checkCapability(epoch) {
-    busy = true;
-    try {
-      const capability = await request("/api/subtitle-sync");
-      if (epoch !== generation || disposed || !enabled) return;
-      if (capability.state === "stale") { contextStale = true; emit("stale"); return; }
-      if (!capability.available) { retry("unavailable", epoch); return; }
-      busy = false; emit("waiting"); controller.tick(position, duration);
-    } catch {
-      if (epoch === generation && !disposed && enabled) retry("error", epoch);
-    } finally { if (epoch === generation && state !== "working") busy = false; }
-  }
-  async function run(time, bucket, epoch, poll = false) {
-    pendingBucket = bucket;
-    busy = true;
-    try {
-      const result = await request(poll ? `/api/subtitle-sync?job=${encodeURIComponent(jobId)}` : "/api/subtitle-sync", poll ? {} : {
-        method: "POST", body: JSON.stringify({ serverInstanceId: context.serverInstanceId, version: context.version,
-            subtitleUrl: context.subtitleUrl, audioIndex: context.audioIndex, time, duration,
-            requestId: `${clientId}:${epoch}:${bucket}:${++requestSequence}` }),
-      });
-      if (epoch !== generation || disposed || !enabled) {
-        if (result.state === "working") cancelJob(result.jobId);
-        return;
-      }
-      if (result.state === "working" && result.jobId) {
-        jobId = result.jobId;
-        if (state !== "working" || stage !== (result.stage || null) || elapsedMs !== (result.elapsedMs || 0)) emit("working", result);
-        timer = setTimer(() => {
-          if (epoch !== generation || disposed || !enabled) return;
-          timer = null; run(time, bucket, epoch, true);
-        }, 1000);
-      } else {
-        if (result.state === "ready" && result.result &&
-            [result.result.start, result.result.end, result.result.offset].every(Number.isFinite) &&
-            result.result.end > result.result.start && Math.abs(result.result.offset) <= 120) {
-          attempted.set(bucket, "ready"); pendingBucket = null; jobId = null; failures = 0;
-          corrections = [...corrections, result.result].slice(-32);
-          emit("ready");
-        } else if (["insufficient", "stale"].includes(result.state)) {
-          attempted.set(bucket, result.state); pendingBucket = null; jobId = null; failures = 0;
-          if (result.state === "stale") contextStale = true;
-          emit(result.state);
-        } else retry(["busy", "unavailable"].includes(result.state) ? result.state : "error", epoch);
-      }
-    } catch {
-      if (epoch === generation && !disposed && enabled) retry("error", epoch);
-    } finally { if (epoch === generation) busy = false; }
-  }
-  const controller = {
-    setContext(next) {
-      if (JSON.stringify(next) === JSON.stringify(context)) return;
-      cancel(); context = { ...next }; corrections = []; attempted = new Map(); failures = 0; contextStale = false; enabled = false; emit("off");
-    },
-    async setEnabled(value) {
-      cancel(); corrections = []; attempted = new Map(); failures = 0;
-      enabled = Boolean(value && eligible() && !disposed && !contextStale);
-      if (!enabled) { emit(value && contextStale ? "stale" : "off"); return; }
-      emit("working");
-      await checkCapability(generation);
-    },
-    tick(time, total) {
-      position = Number(time); duration = Number(total);
-      if (!enabled || disposed || busy || timer || !eligible() ||
-          ["error", "unavailable", "stale"].includes(state) || !Number.isFinite(position) ||
-          !Number.isFinite(duration) || duration <= 0) return;
-      const coverage = corrections.findLast(item => position >= item.start + item.offset && position < item.end + item.offset);
-      let target = position;
-      if (coverage) {
-        if (position < coverage.end + coverage.offset - 25) { if (state !== "ready") emit("ready"); return; }
-        target = Math.min(duration - 1, coverage.end + coverage.offset + 1);
-      } else if (state === "ready") emit("waiting");
-      const bucket = Math.floor(target / 60);
-      if (attempted.has(bucket)) {
-        const settled = coverage ? "ready" : attempted.get(bucket) === "insufficient" ? "insufficient" : "waiting";
-        if (state !== settled) emit(settled);
-        return;
-      }
-      while (attempted.size >= 32) attempted.delete(attempted.keys().next().value);
-      attempted.set(bucket, "working"); emit("working"); run(target, bucket, generation);
-    },
-    seek(time, total) {
-      cancel();
-      position = Number(time); duration = Number(total);
-      if (enabled && ["error", "unavailable", "busy"].includes(state)) { checkCapability(generation); return; }
-      if (enabled && state === "working") emit("waiting");
-      controller.tick(time, total);
-    },
-    destroy() { cancel(); disposed = true; enabled = false; corrections = []; emit("off"); },
-  };
-  return controller;
-}
-
 export function startPlayer(root) {
   const video = root.querySelector("video");
   const caption = root.querySelector('[data-player-part="caption"]');
@@ -709,6 +173,10 @@ export function startPlayer(root) {
   const expectedServerInstanceId =
     root.dataset.serverInstanceId || "";
   const statusUrl = root.dataset.statusUrl || "/api/status";
+  const roomUrl = root.dataset.roomUrl || "";
+  const roomRole = root.dataset.roomRole === "guest" ? "guest" : "host";
+  const roomPanel = roomUrl ? document.querySelector("[data-room-panel]") : null;
+  let room = null;
   const resumeKey = root.dataset.resumeKey
     ? `unilink:position:${root.dataset.resumeKey}`
     : "";
@@ -881,6 +349,51 @@ export function startPlayer(root) {
     if (schedule) {
       scheduleControlsHide();
     }
+  }
+
+  const roomReady = roomPanel?.querySelector("[data-room-ready]");
+  const roomMessage = roomPanel?.querySelector("[data-room-message]");
+  const roomPhase = roomPanel?.querySelector("[data-room-phase]");
+  const roomDebug = roomPanel && new URLSearchParams(location.search).get("debug") === "sync"
+    ? roomPanel.querySelector("[data-room-debug]") : null;
+  if (roomDebug) roomDebug.hidden = false;
+  let roomNotice = "";
+
+  function setRoomMessage(text = "") {
+    roomNotice = text;
+    if (roomMessage) roomMessage.textContent = text;
+  }
+
+  function renderRoom(state, { ready, controller }) {
+    if (!roomPanel) return;
+    const labels = { waiting: "Pendiente de «Listo»", ready: "Listo", loading: "Cargando",
+      playing: "Reproduciendo", paused: "En pausa", disconnected: "Desconectado" };
+    for (const roleName of ["host", "guest"]) {
+      const target = roomPanel.querySelector(`[data-room-person="${roleName}"]`);
+      const participant = state.participants?.[roleName];
+      if (!target || !participant) continue;
+      const text = roleName === "guest" && !participant.joined ? "Sin invitado todavía"
+        : labels[participant.state] || participant.state;
+      target.textContent = text;
+      target.dataset.state = roleName === "guest" && !participant.joined ? "absent" : participant.state;
+    }
+    const roleLabel = role => role === "guest" ? "el invitado" : "el anfitrión";
+    const reasons = {
+      waiting_ready: "Esperando a que los dos pulséis «Listo».",
+      source_changed: "Nuevo contenido: pulsad «Listo» para continuar.",
+      host: "En pausa por el anfitrión.",
+      loading: `En pausa: ${roleLabel(state.pauseReason?.role)} está cargando el vídeo.`,
+      disconnected: `En pausa: ${roleLabel(state.pauseReason?.role)} se ha desconectado.`,
+      guest_left: "En pausa: el invitado ha salido de la sala.",
+      not_ready: `En pausa: ${roleLabel(state.pauseReason?.role)} tiene que volver a pulsar «Listo».`,
+    };
+    if (roomPhase) {
+      roomPhase.textContent = state.phase === "playing" ? "Reproduciendo a la vez."
+        : reasons[state.pauseReason?.code] || "En pausa.";
+    }
+    if (roomReady) roomReady.hidden = ready;
+    if (roomRole === "host" && !controller) setRoomMessage("Otro reproductor de la red local controla la sala.");
+    else if (roomNotice === "Otro reproductor de la red local controla la sala.") setRoomMessage("");
   }
 
   function setMessage(text = "") {
@@ -1211,6 +724,11 @@ export function startPlayer(root) {
       return;
     }
     positionRestored = true;
+    // In a room the shared position wins over this browser's saved position.
+    if (roomUrl) {
+      root.dataset.resumeState = "room";
+      return;
+    }
     const restored = resumeTime(storedPosition(), video.duration);
     if (restored === null) {
       root.dataset.resumeState = "fresh";
@@ -1300,6 +818,12 @@ export function startPlayer(root) {
   }
 
   function seekBy(offsetSeconds, side) {
+    if (room) {
+      room.seek(seekTargetTime(video.currentTime, video.duration, offsetSeconds));
+      if (roomRole === "host") showSeekFeedback(offsetSeconds, side);
+      showControls();
+      return;
+    }
     video.currentTime = seekTargetTime(
       video.currentTime,
       video.duration,
@@ -1355,6 +879,10 @@ export function startPlayer(root) {
   }
 
   async function togglePlayback() {
+    if (room) {
+      room.toggle();
+      return;
+    }
     if (video.paused || video.ended) {
       audioPlayback?.resume();
       try {
@@ -1519,8 +1047,10 @@ export function startPlayer(root) {
         shouldReloadPlayer(status, {
           version: expectedVersion,
           serverInstanceId: expectedServerInstanceId,
-        })
+        }) ||
+        (roomRole === "host" && status.room && Boolean(status.room.open) !== Boolean(roomUrl))
       ) {
+        room?.destroy();
         subtitleSync.destroy();
         syncReporter.destroy();
         location.reload();
@@ -1661,10 +1191,17 @@ export function startPlayer(root) {
   });
 
   seek.addEventListener("input", () => {
+    if (roomUrl) return;
     if (Number.isFinite(video.duration) && video.duration > 0) {
       video.currentTime = (Number(seek.value) / 1000) * video.duration;
       updateClock();
       renderCaption();
+    }
+  });
+  // In a room the host's seek is sent once the slider is released.
+  seek.addEventListener("change", () => {
+    if (room && Number.isFinite(video.duration) && video.duration > 0) {
+      room.seek((Number(seek.value) / 1000) * video.duration);
     }
   });
 
@@ -1763,6 +1300,33 @@ export function startPlayer(root) {
       if (retryButton) retryButton.hidden = true;
     },
   }) : null;
+  if (roomUrl) {
+    if (roomRole === "guest") seek.disabled = true;
+    room = createRoomSync({
+      video,
+      baseUrl: roomUrl,
+      role: roomRole,
+      version: expectedVersion,
+      onState: renderRoom,
+      onMessage: setRoomMessage,
+      onDrift(drift) {
+        if (roomDebug) roomDebug.textContent = `Desfase: ${drift >= 0 ? "+" : ""}${drift.toFixed(2)} s`;
+      },
+      onStale() { room?.destroy(); location.reload(); },
+      onEnded(reason) {
+        if (roomRole === "host") { location.reload(); return; }
+        const text = reason === "expelled"
+          ? "El anfitrión ha retirado esta invitación."
+          : "El anfitrión ha cerrado la sala.";
+        playbackFailure = text;
+        setMessage(text);
+        setRoomMessage(text);
+        if (roomReady) roomReady.hidden = true;
+        audioPlayback?.destroy();
+      },
+    });
+    roomReady?.addEventListener("click", () => room?.markReady());
+  }
   const retryPlayback = () => { savePosition(true); window.location.reload(); };
   retryButton?.addEventListener("click", retryPlayback);
   const retrySubtitles = () => loadSubtitles();
@@ -1771,6 +1335,7 @@ export function startPlayer(root) {
   const statusTimer = setInterval(pollStatus, 1000);
   function stopRequests() {
     disposed = true;
+    room?.destroy();
     controlsObserver?.disconnect();
     subtitleLoadGeneration++;
     subtitleController?.abort();
@@ -1786,6 +1351,7 @@ export function startPlayer(root) {
   return {
     destroy() {
       stopRequests();
+      room?.destroy();
       subtitleSync.destroy();
       syncReporter.destroy();
       syncButton?.removeEventListener("click", toggleSync);

@@ -693,6 +693,26 @@ function layout(
     .player.is-controls-hidden video {
       cursor: none;
     }
+    .room-panel {
+      margin-top: var(--space-6);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      padding: var(--space-5);
+    }
+    .room-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2) var(--space-5); }
+    .room-head h2 { margin: 0; }
+    .room-phase { margin: 0; color: var(--signal); }
+    .room-people { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); list-style: none; margin: var(--space-4) 0; padding: 0; color: var(--muted); }
+    .room-people strong { color: var(--text); font-weight: 600; }
+    .room-people strong[data-state="disconnected"], .room-people strong[data-state="loading"] { color: var(--danger); }
+    .room-people strong[data-state="playing"], .room-people strong[data-state="ready"] { color: var(--signal); }
+    .room-ready { min-width: 160px; }
+    .room-message:empty, .room-debug:empty { display: none; }
+    .room-message { color: var(--muted); margin-bottom: 0; }
+    .room-debug { font-variant-numeric: tabular-nums; color: var(--quiet); }
+    .room-help { color: var(--quiet); font-size: 0.9em; margin-bottom: 0; }
+    .room-invite[hidden] { display: none; }
     .marathon-panel {
       margin-top: var(--space-6);
       border: 1px solid var(--line);
@@ -887,11 +907,11 @@ function layout(
   <a class="skip-link" href="#main-content">Saltar al contenido</a>
   <header class="site-header">
     <span class="wordmark">UNI/LINK <small>local relay</small></span>
-    <span class="network-state">Red local</span>
+    <span class="network-state">${pageClass.split(" ").includes("guest") ? "Sala privada" : "Red local"}</span>
   </header>
   <main id="main-content">${content}</main>
   ${script ? `<script>${script}</script>` : ""}
-  ${pageClass === "watch" ? '<script src="/hls.js"></script>' : ""}
+  ${pageClass.split(" ").includes("watch") ? '<script src="/hls.js"></script>' : ""}
   ${moduleSrc ? `<script type="module" src="${escapeHtml(moduleSrc)}"></script>` : ""}
 </body>
 </html>`;
@@ -932,7 +952,7 @@ export function configurationPage({
        </div>
        <div class="actions">
          <button type="submit">Guardar fuente</button>
-         <a class="button secondary" href="${escapeHtml(manifestUrl.replace(/^http/, "stremio"))}">Instalar addon en Stremio</a>
+         <button class="secondary" type="button" data-copy-addon="${escapeHtml(manifestUrl)}">Copiar URL del addon</button>
        </div>
        <p data-configuration-status role="status" aria-live="polite"></p>
      </form>
@@ -987,6 +1007,17 @@ export function configurationPage({
     `(() => {
       const configuration = document.querySelector('[data-configuration-form]');
       const configurationStatus = configuration.querySelector('[data-configuration-status]');
+      // Stremio turns stremio:// links into https://, which this local http server cannot answer,
+      // so the address is copied and pasted into Stremio's add-on search instead.
+      configuration.querySelector('[data-copy-addon]')?.addEventListener('click', async event => {
+        const addonUrl = event.currentTarget.dataset.copyAddon;
+        try {
+          await navigator.clipboard.writeText(addonUrl);
+          configurationStatus.textContent = 'URL copiada. En Stremio abre Add-ons, pégala en el buscador y pulsa Instalar.';
+        } catch {
+          configurationStatus.textContent = 'Copia esta URL y pégala en el buscador de Add-ons de Stremio: ' + addonUrl;
+        }
+      });
       configuration.addEventListener('submit', async event => {
         event.preventDefault();
         const save = configuration.querySelector('[type="submit"]');
@@ -1187,6 +1218,117 @@ export function configurationPage({
   );
 }
 
+function roomAdminMarkup(token, port) {
+  return `<section class="room-panel" data-room-admin data-token="${escapeHtml(token)}" aria-labelledby="roomAdminTitle">
+       <p class="section-index">03 / Ver juntos</p>
+       <h2 id="roomAdminTitle">Sala privada para un invitado por Internet</h2>
+       <div data-room-setup>
+         <p>Unilink abrirá un túnel temporal de Cloudflare solo para la sala. El enlace dejará de funcionar al cerrarla.</p>
+         <button type="button" data-room-action="publish">Activar sesión pública</button>
+         <details>
+           <summary>Usar mi propio túnel HTTPS</summary>
+           <p>Publica solo el puerto ${escapeHtml(port)} de la sala y pega aquí la dirección HTTPS.</p>
+           <div class="route">
+             <label class="sr-only" for="roomPublicUrl">Dirección pública HTTPS del túnel</label>
+             <input id="roomPublicUrl" type="url" inputmode="url" placeholder="https://…" autocomplete="off" data-room-public-url>
+             <button type="button" data-room-action="create">Crear sala</button>
+           </div>
+         </details>
+       </div>
+       <div data-room-open hidden>
+         <p data-room-summary role="status" aria-live="polite"></p>
+         <div class="route room-invite" data-room-invite hidden>
+           <label class="sr-only" for="roomInvitation">Enlace de invitación</label>
+           <input id="roomInvitation" type="text" readonly data-room-invitation>
+           <button class="secondary" type="button" data-room-action="copy">Copiar enlace</button>
+         </div>
+         <div class="actions">
+           <a class="button" href="/watch">Abrir mi reproductor</a>
+           <button class="secondary" type="button" data-room-action="rotate">Nueva invitación</button>
+           <button class="secondary" type="button" data-room-action="revoke">Retirar invitación</button>
+           <button class="secondary" type="button" data-room-action="close">Cerrar sala</button>
+         </div>
+       </div>
+       <p class="copy-status" data-room-status role="status" aria-live="polite"></p>
+     </section>`;
+}
+
+const ROOM_ADMIN_SCRIPT = `
+  (() => {
+    const root = document.querySelector('[data-room-admin]');
+    const token = root?.dataset?.token;
+    if (!token) return;
+    const publicUrl = root.querySelector('[data-room-public-url]');
+    const setup = root.querySelector('[data-room-setup]');
+    const openPanel = root.querySelector('[data-room-open]');
+    const summary = root.querySelector('[data-room-summary]');
+    const invite = root.querySelector('[data-room-invite]');
+    const invitation = root.querySelector('[data-room-invitation]');
+    const statusText = root.querySelector('[data-room-status]');
+    let filled = false, busy = false, timer = 0, stopped = false, revision = 0;
+    const labels = { waiting: 'todavía no ha pulsado «Listo»', ready: 'está listo', loading: 'está cargando',
+      playing: 'está reproduciendo', paused: 'está en pausa', disconnected: 'se ha desconectado' };
+    function render(status) {
+      if (!filled && !status.open && status.publicUrl) { publicUrl.value = status.publicUrl; filled = true; }
+      if (status.tunnelError) statusText.textContent = status.tunnelError;
+      if (status.startingRoom) statusText.textContent = 'Preparando la sala…';
+      if (!status.startingRoom && statusText.textContent === 'Preparando la sala…') statusText.textContent = '';
+      setup.hidden = Boolean(status.open || status.startingRoom);
+      openPanel.hidden = !status.open;
+      if (!status.open) return;
+      const guest = status.participants?.guest;
+      summary.textContent = guest?.joined
+        ? 'El invitado ' + (labels[guest.state] || guest.state) + '.'
+        : status.invitationPending ? 'Comparte el enlace con tu invitado. Solo sirve para un navegador.'
+          : 'Sala abierta sin invitación activa. Crea una nueva para invitar a alguien.';
+      invite.hidden = !status.invitationUrl;
+      invitation.value = status.invitationUrl || '';
+    }
+    async function call(method, body) {
+      const current = method === 'POST' ? ++revision : revision;
+      const response = await fetch('/api/room', { method, cache: 'no-store',
+        headers: { 'content-type': 'application/json', 'x-unilink-token': token },
+        body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(body?.action === 'publish' ? 75000 : 15000) });
+      const payload = await response.json().catch(() => ({}));
+      if (current === revision && typeof payload?.open === 'boolean') render(payload);
+      if (!response.ok) throw new Error(payload.error || 'No se pudo completar la acción.');
+      return payload;
+    }
+    async function refresh() {
+      clearTimeout(timer);
+      if (stopped) return;
+      try { if (!busy) await call('GET'); } catch { /* The next refresh retries. */ }
+      timer = setTimeout(refresh, 3000);
+    }
+    root.addEventListener('click', async event => {
+      const button = event.target.closest?.('[data-room-action]');
+      if (!button || busy) return;
+      const action = button.dataset.roomAction;
+      if (action === 'copy') {
+        try { await navigator.clipboard.writeText(invitation.value); statusText.textContent = 'Enlace copiado.'; }
+        catch { invitation.select(); statusText.textContent = 'Selecciona el enlace y cópialo manualmente.'; }
+        return;
+      }
+      if (action === 'close' && !confirm('¿Cerrar la sala? El invitado dejará de ver el contenido.')) return;
+      if (action === 'rotate' && !confirm('La invitación actual y el invitado conectado dejarán de tener acceso. ¿Continuar?')) return;
+      busy = true;
+      button.disabled = true;
+      statusText.textContent = action === 'publish' ? 'Conectando con Cloudflare y comprobando el enlace…' : 'Aplicando…';
+      try {
+        await call('POST', action === 'create' ? { action, publicUrl: publicUrl.value } : { action });
+        statusText.textContent = ({ publish: 'Enlace listo para compartir. Puede tardar unos segundos en funcionar.', create: 'Sala creada.', rotate: 'Nueva invitación lista.',
+          revoke: 'Invitación retirada.', close: 'Sala cerrada.' })[action] || '';
+      } catch (error) {
+        statusText.textContent = error.message;
+      } finally {
+        busy = false;
+        button.disabled = false;
+      }
+    });
+    window.addEventListener('pagehide', () => { stopped = true; clearTimeout(timer); });
+    refresh();
+  })();`;
+
 export function activationPage({
   watchUrl,
   active,
@@ -1194,6 +1336,8 @@ export function activationPage({
   preparing = false,
   subtitleWarning = "",
   settingsSaved = false,
+  roomToken = "",
+  roomPort = 17892,
 }) {
   const presentation = streamPresentation(active);
   const subtitleCount = active.subtitles?.length ?? 0;
@@ -1462,8 +1606,9 @@ export function activationPage({
          ${settingsPanel || "<p>No se encontraron pistas para esta fuente.</p>"}
        </aside>
      </section>
+     ${roomToken ? roomAdminMarkup(roomToken, roomPort) : ""}
      <p class="completion-note">El torrent arranca cuando la segunda pantalla solicita el vídeo. Esta pestaña puede cerrarse después.</p>`,
-    copyScript + (preparing ? `
+    copyScript + (roomToken ? ROOM_ADMIN_SCRIPT : "") + (preparing ? `
       (() => {
         let stopped = false;
         let timer;
@@ -1602,6 +1747,7 @@ export function watchPage({
   serverInstanceId = "",
   progressToken = "",
   marathon = null,
+  roomOpen = false,
 }) {
   if (!active) {
     return layout(
@@ -1643,6 +1789,61 @@ export function watchPage({
     );
   }
 
+  return layout(
+    streamPresentation(active).title,
+    playerContent({ active, serverInstanceId, progressToken, marathon,
+      room: roomOpen ? { url: "/api/room/", role: "host" } : null }),
+    "",
+    "watch",
+    "/player.js",
+  );
+}
+
+/** Page served to the remote guest through the room listener. */
+export function guestPage({ active, serverInstanceId = "" }) {
+  if (!active) {
+    return layout(
+      "Sala sin contenido",
+      `<section class="waiting-state" role="status">
+         <p class="waiting-line">Sala privada</p>
+         <h1>El anfitrión todavía no ha elegido qué ver.</h1>
+         <p class="lede">Recarga esta página cuando te avise.</p>
+       </section>`,
+      "",
+      "watch guest",
+    );
+  }
+  return layout(
+    streamPresentation(active).title,
+    playerContent({ active, serverInstanceId, guest: true,
+      room: { url: "/room/", role: "guest" } }),
+    "",
+    "watch guest",
+    "/player.js",
+  );
+}
+
+function roomPanelMarkup(role) {
+  const guest = role === "guest";
+  return `<section class="room-panel" data-room-panel aria-labelledby="roomTitle">
+       <div class="room-head">
+         <h2 id="roomTitle">Sala para ver juntos</h2>
+         <p class="room-phase" data-room-phase role="status" aria-live="polite">Conectando con la sala…</p>
+       </div>
+       <ul class="room-people">
+         <li>${guest ? "Anfitrión" : "Tú (anfitrión)"}: <strong data-room-person="host">—</strong></li>
+         <li>${guest ? "Tú (invitado)" : "Invitado"}: <strong data-room-person="guest">—</strong></li>
+       </ul>
+       <button type="button" class="room-ready" data-room-ready>Listo</button>
+       <p class="room-message" data-room-message role="status" aria-live="polite"></p>
+       <p class="room-debug" data-room-debug hidden></p>
+       <p class="room-help">${guest
+         ? "Pulsa «Listo» cuando estés preparado. El anfitrión controla reproducir, pausar y avanzar; el volumen, el audio y los subtítulos son solo tuyos."
+         : "Pulsa «Listo» y espera a que el invitado también lo esté. Reproducir, pausar y avanzar se aplican a los dos."}</p>
+     </section>`;
+}
+
+function playerContent({ active, serverInstanceId, progressToken = "", marathon = null, room = null, guest = false }) {
   const presentation = streamPresentation(active);
   const subtitles = active.subtitles ?? [];
   const {
@@ -1652,11 +1853,9 @@ export function watchPage({
   } = subtitleSelection(active);
   const subtitleDelay = active.playbackSettings?.subtitleDelay ?? 0;
   const resumeKey = playbackIdentity(active);
-  return layout(
-    presentation.title,
-    `<div class="playback-head">
+  return `<div class="playback-head">
        <div>
-         <p class="eyebrow">Reproducción activa</p>
+         <p class="eyebrow">${room ? "Sala privada" : "Reproducción activa"}</p>
          <h1>${escapeHtml(presentation.title)}</h1>
          ${presentation.details ? `<p class="stream-data">${escapeHtml(presentation.details)}</p>` : ""}
        </div>
@@ -1664,20 +1863,21 @@ export function watchPage({
          <span>Directo desde el host</span>
          <span data-subtitle-status role="status">${escapeHtml(subtitleStatus)}</span>
          <span data-subtitle-delay-state>Sincronización ${formatSubtitleDelay(subtitleDelay)}</span>
-         <span data-local-progress role="status">El progreso se guardará en este navegador.</span>
-         <span data-stremio-progress role="status"></span>
+         ${room ? "" : `<span data-local-progress role="status">El progreso se guardará en este navegador.</span>
+         <span data-stremio-progress role="status"></span>`}
        </div>
      </div>
      <div class="player"
        data-unilink-player
        data-version="${escapeHtml(active.version)}"
        data-server-instance-id="${escapeHtml(serverInstanceId)}"
-       data-status-url="/api/status"
+       data-status-url="${guest ? "/room/status" : "/api/status"}"
+       ${room ? `data-room-url="${escapeHtml(room.url)}" data-room-role="${escapeHtml(room.role)}"` : ""}
        data-hls-url="/hls/${escapeHtml(serverInstanceId)}/${escapeHtml(active.version)}/master.m3u8"
        data-subtitle-url="${escapeHtml(subtitleUrl)}"
        data-subtitle-language="${escapeHtml(selectedSubtitle?.language || "")}"
        data-subtitle-delay="${escapeHtml(subtitleDelay)}"
-       data-resume-key="${escapeHtml(resumeKey)}"
+       data-resume-key="${room ? "" : escapeHtml(resumeKey)}"
        data-progress-token="${escapeHtml(progressToken)}"
        tabindex="0"
        aria-label="Reproductor de ${escapeHtml(presentation.title)}">
@@ -1692,7 +1892,7 @@ export function watchPage({
        <div class="player-controls" aria-label="Controles de reproducción">
          <div class="player-sync-row">
            <button data-player-control="subtitle-retry" type="button" hidden>Reintentar subtítulos</button>
-           <span id="subtitleSyncStatus" data-player-part="subtitle-sync-status" role="status" aria-live="polite">Requiere subtítulos y audio en inglés</span>
+           ${guest ? "" : '<span id="subtitleSyncStatus" data-player-part="subtitle-sync-status" role="status" aria-live="polite">Requiere subtítulos y audio en inglés</span>'}
          </div>
          <div class="player-timeline">
            <label class="sr-only" for="playerSeek">Posición del vídeo</label>
@@ -1717,22 +1917,36 @@ export function watchPage({
            <button data-player-control="captions" type="button"
              aria-label="Activar o desactivar subtítulos" aria-pressed="true"
              ${selectedSubtitle ? "disabled" : 'disabled title="Subtítulos no disponibles"'}>CC</button>
-           <button data-player-control="subtitle-sync" type="button" aria-pressed="false"
+           ${guest ? "" : `<button data-player-control="subtitle-sync" type="button" aria-pressed="false"
              aria-label="Sincronización automática de subtítulos en inglés"
-             aria-describedby="subtitleSyncStatus" disabled>Auto-sync</button>
+             aria-describedby="subtitleSyncStatus" disabled>Auto-sync</button>`}
            <button data-player-control="fullscreen" type="button"
              aria-label="Pantalla completa" title="Pantalla completa (F)">⛶</button>
          </div>
        </div>
        </div>
-     ${marathonPanel(marathon)}
+     ${room ? roomPanelMarkup(room.role) : ""}
+     ${guest ? "" : marathonPanel(marathon)}
      <details class="compatibility">
        <summary>Problemas de reproducción</summary>
-       <p>Mantén Stremio abierto en el PC: prepara el audio compatible para cada pantalla. En Audio puedes elegir entre las pistas que incluye la fuente. Si falla, pulsa Reintentar; si el vídeo sigue sin reproducirse, elige otra fuente en Stremio.</p>
-     </details>`,
+       <p>${guest
+         ? "Si el vídeo se queda cargando, la sala se pausará para los dos hasta que se recupere. Si falla, pulsa Reintentar."
+         : "Mantén Stremio abierto en el PC: prepara el audio compatible para cada pantalla. En Audio puedes elegir entre las pistas que incluye la fuente. Si falla, pulsa Reintentar; si el vídeo sigue sin reproducirse, elige otra fuente en Stremio."}</p>
+     </details>`;
+}
+
+/** Confirmation step for an invitation link: only the POST from this form consumes it. */
+export function joinPage() {
+  return layout(
+    "Invitación",
+    `<div class="page-intro">
+       <p class="eyebrow">Invitación</p>
+       <h1>Te han invitado a ver juntos</h1>
+       <p class="lede">El enlace solo sirve una vez: al entrar quedará asociado a este navegador.</p>
+       <form method="post"><button type="submit">Entrar en la sala</button></form>
+     </div>`,
     "",
-    "watch",
-    "/player.js",
+    "guest join-page",
   );
 }
 

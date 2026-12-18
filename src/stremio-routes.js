@@ -1,7 +1,8 @@
 import { isLocalNetworkAddress } from "./network.js";
 import { isIP } from "node:net";
+import { readJsonBody } from "./http-body.js";
 
-function json(response, status, body) {
+export function json(response, status, body) {
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   response.end(JSON.stringify(body));
 }
@@ -19,10 +20,10 @@ export function sameOriginRequest(request, allowNavigation = false) {
 }
 
 export async function handleStremioRequest({ request, response, pathname, sync, registry,
-  serverInstanceId, adminToken, progressToken, loopback }) {
+  serverInstanceId, adminToken, progressToken, loopback, adminSession = false }) {
   const admin = pathname.startsWith("/api/stremio/");
   if (!admin && pathname !== "/api/progress") return false;
-  if (!sameOriginRequest(request) || (admin && !loopback)) {
+  if (!sameOriginRequest(request) || (admin && !(loopback && adminSession))) {
     json(response, 403, { error: "Acceso no permitido." });
     return true;
   }
@@ -39,16 +40,11 @@ export async function handleStremioRequest({ request, response, pathname, sync, 
     else if (pathname === "/api/stremio/poll") json(response, 200, await sync.pollLink());
     else if (pathname === "/api/stremio/disconnect") json(response, 200, await sync.disconnect());
     else if (pathname === "/api/progress") {
-      let raw = "";
-      for await (const chunk of request) {
-        raw += chunk;
-        if (Buffer.byteLength(raw) > 2048) {
-          json(response, 413, { state: "invalid" });
-          return true;
-        }
+      const { body, error } = await readJsonBody(request, 2048);
+      if (error === 413) {
+        json(response, 413, { state: "invalid" });
+        return true;
       }
-      let body;
-      try { body = JSON.parse(raw); } catch { body = null; }
       if (!body || typeof body !== "object") {
         json(response, 400, { state: "invalid" });
         return true;

@@ -101,7 +101,11 @@ export class StremioSync {
         !/^tt\d+(?::\d+:\d+)?$/.test(id)) return { state: "unsupported" };
     if (!isCurrent()) return { state: "stale" };
     const initialGeneration = this.generation;
-    const config = await this.configStore.load();
+    let config;
+    try { config = await this.configStore.load(); } catch {
+      this.state = "error";
+      return { state: "error" };
+    }
     if (!config.stremioAuthKey) return { state: "disconnected" };
     if (initialGeneration !== this.generation || !isCurrent()) return { state: "stale" };
     if (this.busy) {
@@ -160,7 +164,7 @@ export class StremioSync {
       if (this.pendingReport) {
         const next = this.pendingReport;
         this.pendingReport = null;
-        void this.report(next.active, next.progress, next.isCurrent);
+        this.report(next.active, next.progress, next.isCurrent).catch(() => { this.state = "error"; });
       }
     }
   }

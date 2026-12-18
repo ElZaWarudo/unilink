@@ -1,11 +1,11 @@
 use std::{
-    fs,
+    fs, io,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     path::Path,
     sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -41,6 +41,8 @@ struct TrayItems {
 
 struct AppState {
     lifecycle: Mutex<Lifecycle>,
+    // Admin key handed to our own sidecar; never logged.
+    admin_key: Mutex<Option<String>>,
     items: TrayItems,
 }
 
@@ -203,9 +205,134 @@ fn watch_url() -> String {
 
 fn open_url(url: impl AsRef<str>) {
     if let Err(error) = open::that(url.as_ref()) {
-        eprintln!("No se pudo abrir {}: {error}", url.as_ref());
+        // The query may carry the admin key; never log it.
+        eprintln!("No se pudo abrir {}: {error}", without_query(url.as_ref()));
     }
 }
+
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn configure_url(app: &AppHandle) -> String {
+    let base = format!("{}/configure", local_base_url());
+    let Some(state) = app.try_state::<AppState>() else {
+        return base;
+    };
+    // An adopted external server never receives our key.
+    if state.lifecycle.lock().unwrap().child.is_none() {
+        return base;
+    }
+    let url = match state.admin_key.lock().unwrap().as_deref() {
+        Some(key) => format!("{base}?key={key}"),
+        None => base,
+    };
+    url
+}
+
+const ADMIN_KEY_FILE: &str = "admin-key";
+const ADMIN_KEY_BYTES: usize = 32;
+
+fn valid_admin_key(value: &str) -> bool {
+    value.len() == ADMIN_KEY_BYTES * 2
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(windows)]
+fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            length: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let length = u32::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "buffer too large"))?;
+    // SAFETY: the pointer and length describe a valid, writable buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::Other, "BCryptGenRandom failed"))
+    }
+}
+
+#[cfg(not(windows))]
+fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    fs::File::open("/dev/urandom")?.read_exact(buffer)
+}
+
+fn new_admin_key() -> io::Result<String> {
+    let mut bytes = [0u8; ADMIN_KEY_BYTES];
+    fill_random(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn write_private_file(path: &Path, contents: &str) -> io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
+
+// Reuses the persisted key; a missing, empty or malformed file is replaced.
+fn load_or_create_admin_key(directory: &Path) -> io::Result<String> {
+    let path = directory.join(ADMIN_KEY_FILE);
+    if let Ok(content) = fs::read_to_string(&path) {
+        let key = content.trim();
+        if valid_admin_key(key) {
+            return Ok(key.to_owned());
+        }
+    }
+    fs::create_dir_all(directory)?;
+    let key = new_admin_key()?;
+    let temporary = directory.join(format!("{ADMIN_KEY_FILE}.tmp"));
+    write_private_file(&temporary, &key)?;
+    fs::rename(&temporary, &path)?;
+    Ok(key)
+}
+
+fn port_answers() -> bool {
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, configured_port());
+    TcpStream::connect_timeout(&address.into(), Duration::from_millis(300)).is_ok()
+}
+
+// Polls without holding any lock while sleeping.
+fn wait_until(timeout: Duration, step: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        thread::sleep(step);
+    }
+}
+
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 // Called only by the single lifecycle worker. Menu callbacks never wait for I/O.
 fn start_server(app: &AppHandle) -> Result<(), &'static str> {
@@ -218,18 +345,24 @@ fn start_server(app: &AppHandle) -> Result<(), &'static str> {
     if TcpStream::connect_timeout(&address.into(), Duration::from_millis(500)).is_ok() {
         return Err(PORT_FAILURE);
     }
-    let data_dir = app
+    let app_dir = app
         .path()
         .app_data_dir()
-        .map_err(|_| "Carpeta de datos inaccesible; revise permisos")?
-        .join("data");
+        .map_err(|_| "Carpeta de datos inaccesible; revise permisos")?;
+    let data_dir = app_dir.join("data");
     fs::create_dir_all(&data_dir).map_err(|_| "Carpeta de datos inaccesible; revise permisos")?;
+    let admin_key = load_or_create_admin_key(&app_dir)
+        .map_err(|_| "Carpeta de datos inaccesible; revise permisos")?;
+    *state.admin_key.lock().unwrap() = Some(admin_key.clone());
     let command = app
         .shell()
         .sidecar("unilink-server")
         .map_err(|_| "Falta el servidor; reinstale Unilink")?
         .env("UNILINK_DATA_DIR", data_dir)
-        .env("UNILINK_PORT", configured_port().to_string());
+        .env("UNILINK_PORT", configured_port().to_string())
+        .env("UNILINK_ADMIN_KEY", admin_key)
+        // The sidecar exits when its stdin pipe (held by this process) closes.
+        .env("UNILINK_EXIT_WITH_PARENT", "1");
     let (mut events, child) = command
         .spawn()
         .map_err(|_| "Servidor ausente o bloqueado; revise la instalación")?;
@@ -271,9 +404,13 @@ fn start_server(app: &AppHandle) -> Result<(), &'static str> {
     Err(START_FAILURE)
 }
 
-fn kill_owned_tree(child: CommandChild) -> Result<(), (CommandChild, &'static str)> {
+fn kill_owned_tree(
+    child: CommandChild,
+    exited: impl Fn() -> bool,
+) -> Result<(), (CommandChild, &'static str)> {
     #[cfg(windows)]
     {
+        let _ = &exited;
         use std::os::windows::process::CommandExt;
         // PID comes exclusively from our spawned sidecar; no port-owner lookup.
         let result = std::process::Command::new("taskkill.exe")
@@ -293,13 +430,23 @@ fn kill_owned_tree(child: CommandChild) -> Result<(), (CommandChild, &'static st
     {
         // The shell plugin has no process-group API. Linux descendant cleanup
         // remains a release verification gap; only the owned sidecar is killed.
-        let result = std::process::Command::new("kill")
-            .args(["-TERM", &child.pid().to_string()])
-            .output();
-        if result
-            .map(|result| result.status.success())
-            .unwrap_or(false)
-        {
+        let pid = child.pid().to_string();
+        let signal = |name: &str| {
+            std::process::Command::new("kill")
+                .args([name, pid.as_str()])
+                .output()
+                .map(|result| result.status.success())
+                .unwrap_or(false)
+        };
+        // TERM lets the server clean up; KILL only if it has not exited in time.
+        // The PID cannot be reused before our Terminated event, which `exited` reads.
+        if signal("-TERM") && wait_until(STOP_GRACE, STOP_POLL, &exited) {
+            return Ok(());
+        }
+        if !exited() {
+            signal("-KILL");
+        }
+        if wait_until(Duration::from_secs(2), STOP_POLL, &exited) {
             Ok(())
         } else {
             Err((child, STOP_FAILURE))
@@ -309,9 +456,14 @@ fn kill_owned_tree(child: CommandChild) -> Result<(), (CommandChild, &'static st
 
 fn stop_server(app: &AppHandle) -> Result<(), &'static str> {
     let state = app.state::<AppState>();
-    let child = state.lifecycle.lock().unwrap().child.take();
+    let (child, generation) = {
+        let mut lifecycle = state.lifecycle.lock().unwrap();
+        (lifecycle.child.take(), lifecycle.generation)
+    };
     if let Some(child) = child {
-        if let Err((child, reason)) = kill_owned_tree(child) {
+        // Each poll takes the lock briefly; it is never held while sleeping.
+        let exited = || state.lifecycle.lock().unwrap().exited_generation == Some(generation);
+        if let Err((child, reason)) = kill_owned_tree(child, exited) {
             let mut lifecycle = state.lifecycle.lock().unwrap();
             // The process may have exited while taskkill was running. Its event
             // still records termination after intentional ownership removal.
@@ -320,6 +472,8 @@ fn stop_server(app: &AppHandle) -> Result<(), &'static str> {
                 return Err(reason);
             }
         }
+        // A restart must not adopt our own dying sidecar as an external server.
+        wait_until(STOP_GRACE, STOP_POLL, || !port_answers());
     }
     Ok(())
 }
@@ -428,7 +582,7 @@ fn open_onboarding_when_ready(app: AppHandle) {
     thread::spawn(move || {
         for _ in 0..20 {
             if server_status().is_some() {
-                open_url(format!("{}/configure", local_base_url()));
+                open_url(configure_url(&app));
                 return;
             }
             thread::sleep(Duration::from_millis(500));
@@ -438,11 +592,16 @@ fn open_onboarding_when_ready(app: AppHandle) {
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
-        MENU_CONFIGURE => open_url(format!("{}/configure", local_base_url())),
-        MENU_INSTALL => open_url(format!(
-            "stremio://127.0.0.1:{}/manifest.json",
-            configured_port()
-        )),
+        MENU_CONFIGURE => open_url(configure_url(app)),
+        // Stremio rewrites stremio:// links to https://, which the local http server cannot answer.
+        MENU_INSTALL => {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                let _ = clipboard.set_text(format!(
+                    "http://127.0.0.1:{}/manifest.json",
+                    configured_port()
+                ));
+            }
+        }
         MENU_WATCH => open_url(watch_url()),
         MENU_COPY_WATCH => {
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
@@ -469,7 +628,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let install = MenuItem::with_id(
         app,
         MENU_INSTALL,
-        "Instalar addon en Stremio",
+        "Copiar URL del addon",
         true,
         None::<&str>,
     )?;
@@ -524,6 +683,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             quitting: false,
             exit_ready: false,
         }),
+        admin_key: Mutex::new(None),
         items: TrayItems {
             status,
             configure,
@@ -590,7 +750,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 pub fn run() {
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            open_url(format!("{}/configure", local_base_url()));
+            open_url(configure_url(app));
             schedule_menu_refresh(app);
         }))
         .plugin(tauri_plugin_shell::init())
@@ -610,7 +770,11 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{needs_onboarding, Lifecycle, Operation, Phase};
+    use super::{
+        load_or_create_admin_key, needs_onboarding, valid_admin_key, wait_until, without_query,
+        Lifecycle, Operation, Phase, ADMIN_KEY_FILE,
+    };
+    use std::{cell::Cell, time::Duration};
 
     fn stopped() -> Lifecycle {
         Lifecycle {
@@ -707,6 +871,71 @@ mod tests {
         state.terminated(2);
         assert!(!state.complete(Operation::Start, Ok(())));
         assert_eq!(state.phase, Phase::Running);
+    }
+
+    #[test]
+    fn stop_wait_observes_only_the_stopped_generation() {
+        let mut state = stopped();
+        // stop_server removes ownership, then polls exited_generation.
+        let generation = state.generation;
+        state.terminated(generation - 1);
+        assert_eq!(state.exited_generation, None);
+        state.terminated(generation);
+        assert_eq!(state.exited_generation, Some(generation));
+        assert_eq!(state.phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn bounded_wait_polls_until_done_or_deadline() {
+        let polls = Cell::new(0);
+        assert!(wait_until(Duration::from_secs(5), Duration::from_millis(1), || {
+            polls.set(polls.get() + 1);
+            polls.get() == 3
+        }));
+        assert_eq!(polls.get(), 3);
+        let started = std::time::Instant::now();
+        assert!(!wait_until(
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || false
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn logged_urls_never_include_the_admin_key() {
+        assert_eq!(
+            without_query("http://127.0.0.1:17891/configure?key=secret"),
+            "http://127.0.0.1:17891/configure"
+        );
+        assert_eq!(without_query("http://127.0.0.1/watch"), "http://127.0.0.1/watch");
+    }
+
+    #[test]
+    fn admin_key_is_persisted_reused_and_regenerated_when_invalid() {
+        let directory = temporary_path("admin-key-dir");
+        let _ = fs::remove_dir_all(&directory);
+        let key = load_or_create_admin_key(&directory).unwrap();
+        assert!(valid_admin_key(&key));
+        assert_eq!(load_or_create_admin_key(&directory).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(directory.join(ADMIN_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        for invalid in ["", "short", "G".repeat(64).as_str()] {
+            fs::write(directory.join(ADMIN_KEY_FILE), invalid).unwrap();
+            let replaced = load_or_create_admin_key(&directory).unwrap();
+            assert!(valid_admin_key(&replaced));
+            assert_ne!(replaced, key);
+        }
+        fs::remove_file(directory.join(ADMIN_KEY_FILE)).unwrap();
+        assert!(valid_admin_key(&load_or_create_admin_key(&directory).unwrap()));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     use std::{fs, path::PathBuf};

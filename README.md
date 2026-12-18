@@ -72,7 +72,12 @@ Install the add-on:   http://127.0.0.1:17891/manifest.json
 Second screen:        http://YOUR-COMPUTER-IP:17891/watch
 ```
 
-1. Open the configuration page on the computer running Unilink.
+The configuration page is administrative: open it with **Configure** in the tray
+menu, which signs that browser in. Opening the address directly shows a notice
+instead. When running the server from a terminal, use the
+`/configure?key=...` address it prints at startup.
+
+1. Open the configuration page from the tray on the computer running Unilink.
 2. Paste the complete URL of your configured Torrentio manifest and save it.
 3. Install `http://127.0.0.1:17891/manifest.json` in Stremio.
 4. Open a movie or episode and select a result beginning with **Unilink**.
@@ -209,6 +214,53 @@ owner-only permissions; Windows uses the data directory's inherited permissions.
 Connecting and disconnecting are available only from the PC. You may need to
 connect again if Stremio revokes the session.
 
+## Watching together over the Internet
+
+A private room lets one guest on another Internet connection watch the same
+source as the host, with play, pause, and seek synchronized. The guest needs
+only a browser: no Stremio, Unilink, or VPN.
+
+1. Select a source in Stremio as usual.
+2. On the PC, go to **/session → Ver juntos → Activar sesión pública**.
+   Unilink starts a temporary Cloudflare tunnel and checks the local room after Cloudflare connects.
+   Install `cloudflared` on the host PATH once or set `UNILINK_CLOUDFLARED` to its executable path.
+3. Choose **Copiar enlace** and send the invitation privately. Closing the room
+   or exiting Unilink stops the automatic tunnel. For a tunnel you manage yourself,
+   use **Usar mi propio túnel HTTPS** with only the room port (default 17892).
+4. The host opens **Abrir mi reproductor** on the LAN; the guest opens the link.
+   Both press **Listo**. When both are ready, the host presses play.
+
+How it behaves:
+
+- The room port listens only while a room is open and serves only the room
+  page, the player, HLS segments, and subtitles. Configuration, activation, and
+  the Stremio account remain on the main port, which never accepts relayed
+  requests: anything carrying tunnel or proxy headers is refused there.
+- An invitation works once. Opening it only shows a confirmation page, so
+  messenger link previews do not use it up; pressing **Entrar en la sala**
+  exchanges the secret for a browser session cookie, so a forwarded link cannot
+  be reused afterwards. **Nueva invitación**
+  replaces the guest; **Retirar invitación** cuts them off immediately; **Cerrar
+  sala** ends the room. Rooms expire after 6 hours.
+- Only the host controls playback. The server rejects playback commands from the
+  guest. Volume, audio track, and captions stay local to each browser.
+- Playback starts on both screens at a time scheduled about 1.5 seconds ahead.
+  Each player then compares its position with the room once per second,
+  adjusting speed slightly for small differences and seeking when the gap
+  exceeds 1.5 seconds. Add `?debug=sync` to the player URL to see the current
+  offset. The target is a gap under one second during steady playback, but this
+  has not been measured yet on real networks and browsers.
+- If someone stays loading for more than 3 seconds or disconnects for more than
+  5 seconds, the room pauses for both and shows why. Changing the source in
+  Stremio, including the next marathon episode, pauses the room and asks both
+  to press **Listo** again.
+- If the tunnel buffers event streams, the player falls back to polling.
+
+The host's upload speed must sustain the guest's stream: a source served at
+about 8 Mbps needs roughly 8 Mbps of upload plus headroom. Unilink does not
+reduce the bitrate for slow connections. Share only content you are allowed to
+stream.
+
 ## Configuration
 
 The server can also be run directly for development:
@@ -223,6 +275,7 @@ Environment variables:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `UNILINK_PORT` | `17891` | HTTP port used by Unilink. |
+| `UNILINK_ROOM_PORT` | `17892` | Loopback port for the watch-together room; expose only this one through a tunnel. |
 | `UNILINK_LAN_HOST` | Auto-detected | LAN address advertised to other devices. |
 | `STREMIO_SERVER_URL` | `http://127.0.0.1:11470` | Local Stremio streaming server. |
 | `UNILINK_METADATA_MANIFEST_URL` | Cinemeta v3 | Stremio-compatible metadata add-on. |
@@ -310,7 +363,8 @@ test/          Node.js test suite
 - The `/watch` page has no authentication and is intended only for trusted local
   networks.
 - Do not expose port `17891` to the Internet or configure router port
-  forwarding for it.
+  forwarding for it. To watch with someone outside your network, use the room
+  port described in [Watching together over the Internet](#watching-together-over-the-internet).
 - Configuration and activation endpoints accept connections only from the
   computer running Unilink.
 - If Windows Firewall prompts for access, allow Unilink only on private

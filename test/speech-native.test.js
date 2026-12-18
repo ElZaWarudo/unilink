@@ -24,7 +24,8 @@ async function fixture(t) {
   const modelBytes = Buffer.from('test model');
   const model = { url: 'https://invalid.example/test-model', sha256: hash(modelBytes) };
   return { paths, manifest, saveManifest, sourcePath, bytes, modelBytes, model,
-    options: { source: pathToFileURL(`${sourcePath}/`), model, fetchImpl: async () => new Response(modelBytes) } };
+    options: { source: pathToFileURL(`${sourcePath}/`), model, platform: 'win32',
+      fetchImpl: async () => new Response(modelBytes) } };
 }
 
 test('native setup validates bundled bytes before touching installed files', async t => {
@@ -93,4 +94,16 @@ test('cancelling model download removes partial file and preserves old model', a
   assert.equal(await readFile(f.paths.nativeModel, 'utf8'), 'old model');
   await assert.rejects(access(`${f.paths.nativeModel}.download`));
   assert.equal(cancelStream, true);
+});
+
+test('native setup fails fast off Windows without touching installed files', async t => {
+  const f = await fixture(t);
+  let fetched = false;
+  for (const platform of ['linux', 'darwin']) {
+    await assert.rejects(installNative(f.paths, new AbortController().signal, {
+      ...f.options, platform, fetchImpl: async () => { fetched = true; throw Error('unexpected'); },
+    }), /solo está disponible en Windows/);
+  }
+  assert.equal(fetched, false);
+  await assert.rejects(access(f.paths.nativeExecutable));
 });

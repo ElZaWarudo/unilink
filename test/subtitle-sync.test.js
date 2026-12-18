@@ -257,3 +257,35 @@ test("HTTP flow binds English subtitles and selected HLS audio, rejects CSRF/sta
   registry.setSubtitles([{ id: "spanish", language: "es", label: "Español", url: "https://example.com/es.vtt" }]);
   assert.equal((await post()).status, 422);
 });
+
+test("a failed release recovers automatically once the old worker has really exited", async t => {
+  const sync = new SubtitleSync();
+  t.after(() => sync.close());
+  let exit;
+  const exited = new Promise(resolve => { exit = resolve; });
+  const oldService = { close: async () => { throw new Error("speech worker termination unconfirmed; retry close"); },
+    exited: () => exited };
+  sync.service = oldService;
+  await assert.rejects(sync.release(), /termination unconfirmed/);
+  assert.equal(sync.service, oldService);
+  assert.equal(sync.start(context()).state, "busy");
+  exit();
+  await delay(0);
+  assert.notEqual(sync.service, oldService);
+  assert.equal(sync.service.closed, false);
+  assert.equal(sync.recovering, null);
+});
+
+test("a missing ffmpeg fails that run without poisoning the shared paths", async t => {
+  const paths = { python: "/missing/python", model: "/missing/model", backend: "cpu",
+    ffmpeg: "unilink-missing-ffmpeg-test", ffprobe: "unilink-missing-ffprobe-test" };
+  const sync = new SubtitleSync({ paths });
+  t.after(() => sync.close());
+  let called = false;
+  sync.service = { run: async () => { called = true; }, close: async () => {} };
+  await assert.rejects(sync.run({ subtitles: "WEBVTT" }, new AbortController().signal, () => {}), /ffmpeg unavailable/);
+  assert.equal(called, false);
+  assert.equal(sync.paths.ffmpeg, "unilink-missing-ffmpeg-test");
+  assert.equal(sync.paths.ffprobe, "unilink-missing-ffprobe-test");
+  assert.equal(await sync.available(), false);
+});

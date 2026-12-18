@@ -22,8 +22,11 @@ export async function nativeInstalled(paths) {
   return Promise.all([access(paths.nativeExecutable), access(paths.nativeModel)]).then(() => true, () => false);
 }
 
-export async function installNative(paths, signal, { source = bundle, fetchImpl = fetch, model = NATIVE_MODEL } = {}) {
+export async function installNative(paths, signal, { source = bundle, fetchImpl = fetch, model = NATIVE_MODEL,
+  platform = process.platform } = {}) {
   signal.throwIfAborted();
+  // The bundle only contains the Windows build (unilink-whisper.exe).
+  if (platform !== 'win32') throw new Error('Vulkan solo está disponible en Windows. Elige CPU o CUDA para Auto-sync inglés.');
   const manifest = JSON.parse(await readFile(new URL('manifest.json', source), 'utf8'));
   if (manifest.version !== 1 || manifest.backend !== 'vulkan' || manifest.whisperVersion !== '1.9.4' ||
       !Array.isArray(manifest.files) || manifest.files.length > 20 ||

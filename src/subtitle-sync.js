@@ -108,10 +108,10 @@ export class SubtitleSync {
     this.paths = { ...paths };
     this.service = run ? null : new SpeechService({ paths: this.paths });
     this.run = run || (async (input, signal, progress) => {
-      const paths = this.service.paths;
-      paths.ffmpeg = await resolveExecutable(paths.ffmpeg);
-      paths.ffprobe = await resolveExecutable(paths.ffprobe);
-      return this.service.run(input, signal, progress);
+      // Resolve per run: a temporarily missing ffmpeg must not poison the shared paths.
+      const [ffmpeg, ffprobe] = await Promise.all([resolveExecutable(this.paths.ffmpeg), resolveExecutable(this.paths.ffprobe)]);
+      if (!ffmpeg || !ffprobe) throw new Error("ffmpeg unavailable");
+      return this.service.run({ ...input, ffmpeg, ffprobe }, signal, progress);
     });
     this.available = available || (() => speechAvailable(this.paths));
     this.timeoutMs = timeoutMs;
@@ -149,7 +149,7 @@ export class SubtitleSync {
 
   start({ key, isCurrent, prepare, window, requestId }) {
     if (this.closed) return { state: "unavailable" };
-    if (this.releasing || this.changingBackend) return { state: "busy" };
+    if (this.releasing || this.changingBackend || this.recovering) return { state: "busy" };
     if (!isCurrent()) return { state: "stale" };
     for (const [id, job] of this.jobs) {
       if (!job.isCurrent() || this.now() - job.created > 600000) {
@@ -201,11 +201,24 @@ export class SubtitleSync {
     if (!this.releasing) this.releasing = (async () => {
       for (const job of this.running) this.cancel(job.id);
       if (this.service) {
-        await this.service.close();
+        const service = this.service;
+        try { await service.close(); } catch (error) {
+          this.replaceAfterExit(service);
+          throw error;
+        }
         if (!this.closed) this.service = new SpeechService({ paths: this.paths });
       }
     })().finally(() => { this.releasing = null; });
     return this.releasing;
+  }
+
+  // An unconfirmed stop leaves a closed service; replace it only once its worker
+  // has really exited, so two workers never run at once. Jobs stay "busy" meanwhile.
+  replaceAfterExit(service) {
+    if (this.recovering || typeof service.exited !== "function") return;
+    this.recovering = service.exited().then(() => {
+      if (!this.closed && this.service === service) this.service = new SpeechService({ paths: this.paths });
+    }, () => {}).finally(() => { this.recovering = null; });
   }
 
   close() { this.closed = true; return this.release(); }

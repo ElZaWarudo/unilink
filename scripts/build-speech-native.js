@@ -79,9 +79,17 @@ if (args.includes('--verify-only')) {
   await mkdir(cache, { recursive: true });
   // Prevent two builders from replacing the same generated sources or outputs.
   const lock = join(cache, 'unilink-build.lock');
-  await mkdir(lock);
+  try { await mkdir(lock); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    // A build never takes hours; an older lock was left by an interrupted build.
+    if (Date.now() - (await stat(lock)).mtimeMs < 6 * 3600_000) {
+      throw new Error(`Another native build holds the lock ${lock}. If no build is running, delete that directory and retry.`);
+    }
+    console.log(`Removing stale build lock ${lock}`);
+    await rm(lock, { recursive: true, force: true });
+    await mkdir(lock);
+  }
   try {
-    const stageOnly = args.includes('--stage-only');
     const source = join(cache, 'whisper.cpp-1.9.4');
     const headers = join(cache, 'Vulkan-Headers-1.4.335', 'include');
     const spirv = join(cache, 'spirv-install');

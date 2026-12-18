@@ -1,13 +1,39 @@
 import { spawn, execFile } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+const DIRECTORY_PREFIX = 'unilink-speech-service-';
+// Directories of workers owned by this process are never swept.
+const ownedDirectories = new Set();
+
+// A forced tray stop (taskkill /F) skips cleanup; remove leftovers of earlier runs.
+export async function sweepStaleSpeechDirectories({ root = tmpdir(), maxAgeMs = 24 * 3600_000, now = Date.now() } = {}) {
+  const removed = [];
+  let names;
+  try { names = await readdir(root); } catch { return removed; }
+  for (const name of names) {
+    if (!name.startsWith(DIRECTORY_PREFIX)) continue;
+    const path = join(root, name);
+    if (ownedDirectories.has(path)) continue;
+    try {
+      const info = await stat(path);
+      if (!info.isDirectory() || now - info.mtimeMs < maxAgeMs) continue;
+      await rm(path, { recursive: true, force: true, maxRetries: 3 });
+      removed.push(path);
+    } catch { /* Best effort: in use, already removed or not permitted. */ }
+  }
+  return removed;
+}
+
+let startupSweep = null;
+
 // One private stdio worker per Unilink server, never a network-facing daemon.
 export class SpeechService {
   constructor({ paths, spawnImpl = spawn, execFileImpl = execFile, platform = process.platform,
-    cancelGraceMs = 10000, stopTimeoutMs = 5000 } = {}) {
+    cancelGraceMs = 10000, stopTimeoutMs = 5000, sweep = () => (startupSweep ??= sweepStaleSpeechDirectories()) } = {}) {
+    Promise.resolve().then(sweep).catch(() => {});
     this.paths = paths;
     this.spawn = spawnImpl;
     this.cancelGraceMs = cancelGraceMs;
@@ -23,8 +49,9 @@ export class SpeechService {
   async ensureWorker() {
     if (this.closed) throw new Error('speech service closed');
     if (this.worker?.stopping) {
-      if (this.worker.stopError) throw this.worker.stopError;
-      await (this.worker.stopPromise || this.worker.done);
+      // An unconfirmed stop only blocks until the old worker has really exited.
+      if (this.worker.stopError && !this.worker.exited) throw this.worker.stopError;
+      await (this.worker.exited ? this.worker.done : this.worker.stopPromise || this.worker.done);
     }
     if (this.closed) throw new Error('speech service closed');
     if (this.worker) return this.worker;
@@ -33,7 +60,8 @@ export class SpeechService {
   }
 
   async openWorker() {
-    const directory = await mkdtemp(join(tmpdir(), 'unilink-speech-service-'));
+    const directory = await mkdtemp(join(tmpdir(), DIRECTORY_PREFIX));
+    ownedDirectories.add(directory);
     try {
       for (const name of ['worker.py', 'alignment.py', 'backends.py']) {
         await writeFile(join(directory, name), await readFile(new URL(`./speech/${name}`, import.meta.url)));
@@ -49,9 +77,14 @@ export class SpeechService {
           worker.exited = true;
           worker.stopping = true;
           for (const [id, job] of this.pending) {
-            if (job.worker === worker) this.finish(id, new Error('speech worker stopped'));
+            if (job.worker !== worker) continue;
+            const error = new Error('speech worker stopped');
+            // Jobs still wanted when another job's stuck cancellation retired the worker.
+            if (worker.retiredByCancel && !job.signal.aborted) error.collateral = true;
+            this.finish(id, error);
           }
           await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+          ownedDirectories.delete(directory);
           if (this.worker === worker) this.worker = null;
           resolveDone();
         });
@@ -83,6 +116,7 @@ export class SpeechService {
       return worker;
     } catch (error) {
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      ownedDirectories.delete(directory);
       throw error;
     }
   }
@@ -138,6 +172,16 @@ export class SpeechService {
   }
 
   async run(input, signal, onProgress = () => {}) {
+    try {
+      return await this.dispatch(input, signal, onProgress);
+    } catch (error) {
+      // Re-dispatch once, transparently, on a fresh worker.
+      if (!error.collateral || signal.aborted || this.closed) throw error;
+      return this.dispatch(input, signal, onProgress);
+    }
+  }
+
+  async dispatch(input, signal, onProgress) {
     signal.throwIfAborted();
     const worker = await this.ensureWorker();
     signal.throwIfAborted();
@@ -151,8 +195,8 @@ export class SpeechService {
       const id = randomUUID();
       const message = JSON.stringify({ type: 'align', id, input: {
         mediaUrl: input.mediaUrl, subtitlePath, audioIndex: input.audioIndex,
-        start: input.start, duration: input.duration, ffmpeg: this.paths.ffmpeg,
-        ffprobe: this.paths.ffprobe, modelPath: resolve(this.paths.model),
+        start: input.start, duration: input.duration, ffmpeg: input.ffmpeg ?? this.paths.ffmpeg,
+        ffprobe: input.ffprobe ?? this.paths.ffprobe, modelPath: resolve(this.paths.model),
         backend: this.paths.backend || 'cpu', nativeExecutable: this.paths.nativeExecutable,
         nativeModel: this.paths.nativeModel,
       } }) + '\n';
@@ -161,7 +205,10 @@ export class SpeechService {
         const job = { worker, signal, onProgress, resolve: resolveJob, reject };
         job.abort = () => {
           worker.child.stdin.write(JSON.stringify({ type: 'cancel', id }) + '\n');
-          job.cancelTimer = setTimeout(() => this.stop(worker), this.cancelGraceMs);
+          job.cancelTimer = setTimeout(() => {
+            worker.retiredByCancel = true;
+            this.stop(worker);
+          }, this.cancelGraceMs);
         };
         this.pending.set(id, job);
         signal.addEventListener('abort', job.abort, { once: true });
@@ -171,6 +218,12 @@ export class SpeechService {
       // Only this request's mkdtemp directory, after acknowledgment or process exit.
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+
+  // Resolves once no worker of this service is alive (it may never resolve if one hangs).
+  async exited() {
+    if (this.opening) await this.opening.catch(() => {});
+    if (this.worker) await this.worker.done;
   }
 
   async close() {

@@ -73,3 +73,22 @@ test('the real packaging gate rejects stale, modified, missing and unexpected na
   await writeFile(join(native, 'bridge.cpp'), 'changed native source');
   await assert.rejects(verify(), /stale/);
 });
+
+test('an existing build lock is reported with its path instead of a bare EEXIST', {
+  skip: process.platform !== 'win32' || process.arch !== 'x64',
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'unilink-build-lock-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'scripts'));
+  await writeFile(join(root, 'package.json'), '{"type":"module"}');
+  await writeFile(join(root, 'scripts', 'build-speech-native.js'),
+    await readFile(new URL('../scripts/build-speech-native.js', import.meta.url)));
+  const lock = join(root, 'build', 'whisper-cpp-probe', 'unilink-build.lock');
+  await mkdir(lock, { recursive: true });
+  await assert.rejects(execute(process.execPath, [join(root, 'scripts', 'build-speech-native.js')],
+    { windowsHide: true, timeout: 30000 }), error => {
+    assert.match(error.stderr, /holds the lock/);
+    assert.ok(error.stderr.includes(lock));
+    return true;
+  });
+});

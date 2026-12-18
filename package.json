@@ -1,6 +1,6 @@
 {
   "name": "unilink",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Local bridge between Torrentio, Stremio, and browsers on your local network.",
@@ -13,7 +13,7 @@
     "build:sidecar": "node scripts/build-speech-native.js --verify-only && pkg . --target host --output build/unilink-server && node scripts/prepare-sidecar.js",
     "build:desktop": "tauri build",
     "test": "node --test test/*.test.js",
-    "check": "node --check src/config.js && node --check src/hls.js && node --check src/index.js && node --check src/marathon.js && node --check src/network.js && node --check src/pages.js && node --check src/player.js && node --check src/server.js && node --check src/stremio-sync.js && node --check src/stremio-routes.js && node --check src/streams.js && node --check src/subtitle-delay.js && node --check src/subtitles.js && node --check scripts/prepare-sidecar.js && node --check src/subtitle-sync.js && node --check scripts/setup-subtitle-sync.js && node --check src/speech-setup.js && node --check src/speech-service.js",
+    "check": "node --check src/config.js && node --check src/hls.js && node --check src/index.js && node --check src/marathon.js && node --check src/network.js && node --check src/pages.js && node --check src/player.js && node --check src/player-assets.js && node --check src/player/audio.js && node --check src/player/captions.js && node --check src/player/room-sync.js && node --check src/player/subtitle-sync.js && node --check src/server.js && node --check src/stremio-sync.js && node --check src/stremio-routes.js && node --check src/streams.js && node --check src/subtitle-delay.js && node --check src/subtitles.js && node --check scripts/prepare-sidecar.js && node --check src/subtitle-sync.js && node --check scripts/setup-subtitle-sync.js && node --check src/speech-setup.js && node --check src/speech-service.js && node --check src/speech-native.js && node --check src/subtitle-sync-status.js && node --check scripts/build-speech-native.js && node --check src/room.js && node --check src/room-routes.js && node --check src/room-tunnel.js && node --check src/room-server.js && node --check src/http-body.js",
     "test:speech": "python -B -m unittest discover -s src/speech -p test_*.py"
   },
   "engines": {
@@ -26,6 +26,7 @@
   "pkg": {
     "assets": [
       "src/player.js",
+      "src/player/*.js",
       "src/speech/worker.py",
       "src/speech/alignment.py",
       "src/speech/backends.py",

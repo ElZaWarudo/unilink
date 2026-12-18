@@ -35,6 +35,8 @@ const MESSAGES = {
   verifying: "Comprobando la instalación…",
 };
 
+const VULKAN_UNSUPPORTED = "Vulkan solo está disponible en Windows. Elige CPU o CUDA para Auto-sync inglés.";
+
 function failureMessage(state, aborted) {
   if (aborted) return "La instalación se detuvo. Puedes volver a intentarlo.";
   if (state === "checking") return "No se encontró Python 3.10 o posterior. Instálalo en el PC y vuelve a intentarlo.";
@@ -45,9 +47,12 @@ function failureMessage(state, aborted) {
 export class SpeechSetup {
   constructor({ paths = speechPaths(), python = process.env.UNILINK_SETUP_PYTHON || (process.platform === "win32" ? "python" : "python3"),
     run = runSetupProcess, available = () => speechAvailable(paths), makeDirectory = mkdir,
-    installNativeImpl = installNative, nativeAvailable = nativeInstalled, timeoutMs = 20 * 60_000 } = {}) {
-    Object.assign(this, { paths: { ...paths }, python, run, available, makeDirectory, installNativeImpl, nativeAvailable, timeoutMs });
-    this.result = { state: "idle", message: "Instala el motor local para sincronizar audio y subtítulos en inglés." };
+    installNativeImpl = installNative, nativeAvailable = nativeInstalled, timeoutMs = 20 * 60_000,
+    platform = process.platform } = {}) {
+    Object.assign(this, { paths: { ...paths }, python, run, available, makeDirectory, installNativeImpl, nativeAvailable, timeoutMs, platform });
+    this.result = this.unsupported()
+      ? { state: "error", message: VULKAN_UNSUPPORTED }
+      : { state: "idle", message: "Instala el motor local para sincronizar audio y subtítulos en inglés." };
     this.task = null;
     this.closed = false;
     this.probeController = new AbortController();
@@ -74,11 +79,19 @@ export class SpeechSetup {
         this.result = { state: "ready", message: "Motor de inglés disponible. Activa Auto-sync inglés en el reproductor." };
       }
     }
-    return { ...this.result, backend: this.paths.backend || "cpu", busy: Boolean(this.task) };
+    return { ...this.result, backend: this.paths.backend || "cpu", busy: Boolean(this.task),
+      backends: this.platform === "win32" ? [...SPEECH_BACKENDS] : SPEECH_BACKENDS.filter(name => name !== "vulkan") };
   }
+
+  // The bundled whisper.cpp engine is a Windows-only build.
+  unsupported() { return this.paths.backend === "vulkan" && this.platform !== "win32"; }
 
   start() {
     if (this.task || this.closed) return { ...this.result, busy: Boolean(this.task) };
+    if (this.unsupported()) {
+      this.result = { state: "error", message: VULKAN_UNSUPPORTED };
+      return { ...this.result, busy: false };
+    }
     this.probeController.abort();
     this.controller = new AbortController();
     this.result = { state: "checking", message: MESSAGES.checking };
@@ -114,8 +127,10 @@ export class SpeechSetup {
     const venv = dirname(dirname(this.paths.python));
     await this.makeDirectory(dirname(venv), { recursive: true });
     await step("environment", this.python, ["-m", "venv", venv]);
-    await step("dependencies", this.paths.python, ["-m", "pip", "install", "faster-whisper==1.2.1", "ctranslate2==4.8.2"]);
-    await step("model", this.paths.python, ["-c", "from huggingface_hub import snapshot_download; import sys; snapshot_download('Systran/faster-whisper-base.en', local_dir=sys.argv[1], allow_patterns=['model.bin', 'config.json', 'tokenizer.json', 'vocabulary.*'])", this.paths.model]);
+    // A personal pip.ini may point at a private index that asks for credentials; always use PyPI and never prompt.
+    await step("dependencies", this.paths.python, ["-m", "pip", "install", "--no-input",
+      "--index-url", "https://pypi.org/simple", "faster-whisper==1.2.1", "ctranslate2==4.8.2"]);
+    await step("model", this.paths.python, ["-c", "from huggingface_hub import snapshot_download; import sys; snapshot_download('Systran/faster-whisper-base.en', revision='3d3d5dee26484f91867d81cb899cfcf72b96be6c', local_dir=sys.argv[1], allow_patterns=['model.bin', 'config.json', 'tokenizer.json', 'vocabulary.*'])", this.paths.model]);
     this.result = { state: "verifying", message: MESSAGES.verifying };
     if (!await this.available()) throw new Error("unavailable");
     await this.probe(signal);
@@ -152,7 +167,7 @@ export class SpeechSetup {
     this.probeController = new AbortController();
     this.paths.backend = backend;
     this.readiness = null;
-    this.result = { state: "idle", message: backend === "vulkan"
+    this.result = this.unsupported() ? { state: "error", message: VULKAN_UNSUPPORTED } : { state: "idle", message: backend === "vulkan"
       ? "Instala whisper.cpp para usar Vulkan. Si falla, Auto-sync usará CPU."
       : backend === "cuda" ? "CUDA requiere NVIDIA, CUDA 12 y cuDNN 9 en el PC. Si no están disponibles, Auto-sync usará CPU."
         : "Motor CPU seleccionado." };

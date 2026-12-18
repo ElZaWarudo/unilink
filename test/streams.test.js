@@ -347,3 +347,24 @@ test("undo restores the last removed item and a new activation invalidates recov
   registry.activate(id);
   assert.equal(registry.marathonStatus().canUndo, false);
 });
+
+test("navegar por títulos no expulsa las fuentes preparadas de la maratón", () => {
+  const registry = new StreamRegistry();
+  const source = (n) => ({ url: `https://example.com/${n}.mkv` });
+  const items = Array.from({ length: 10 }, (_, index) => ({
+    id: `ep-${index}`,
+    title: `Episodio ${index}`,
+    candidateIds: [0, 1, 2].map((n) => registry.addCandidate(source(`${index}-${n}`))),
+  }));
+  registry.setMarathon({ items });
+  for (let n = 0; n < 600; n++) registry.addCandidate(source(`browse-${n}`));
+  assert.ok(registry.candidates.size <= registry.maxCandidates + 30);
+  const status = registry.marathonStatus();
+  assert.ok(status.items.every((item) => item.prepared && item.sourceCount === 3));
+  assert.equal(registry.advanceMarathon("ep-0").url, "https://example.com/0-0.mkv");
+  registry.removeMarathonItem("ep-1");
+  for (let n = 0; n < 600; n++) registry.addCandidate(source(`more-${n}`));
+  registry.undoMarathonRemoval();
+  assert.equal(registry.advanceMarathon("ep-1").url, "https://example.com/1-0.mkv");
+  assert.ok(registry.candidates.size <= registry.maxCandidates + 30);
+});

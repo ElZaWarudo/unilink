@@ -1,16 +1,24 @@
+import { startRoomTunnel } from "./room-tunnel.js";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { HLS_RESOURCE, proxyHls } from "./hls.js";
+import { readFormBody, readJsonBody } from "./http-body.js";
 import { StremioSync } from "./stremio-sync.js";
-import { handleStremioRequest, sameOriginRequest } from "./stremio-routes.js";
+import { handleStremioRequest, json as sendStremioJson, sameOriginRequest } from "./stremio-routes.js";
+import { resolvePolicy } from "./route-policy.js";
 import { SubtitleSync } from "./subtitle-sync.js";
 import { SubtitleSyncStatus } from "./subtitle-sync-status.js";
 import { SpeechSetup } from "./speech-setup.js";
 
+import { RoomManager } from "./room.js";
+import { handleRoomRequest } from "./room-routes.js";
+import { DEFAULT_ROOM_PORT, RoomListener, createRoomRequestHandler } from "./room-server.js";
+
 import {
   SPEECH_BACKENDS,
+  normalizeRoomPublicUrl,
   normalizeTorrentioManifestUrl,
   torrentioResourceUrl,
 } from "./config.js";
@@ -37,6 +45,7 @@ import {
   activationPage,
   configurationPage,
   errorPage,
+  guestPage,
   subtitleSelection,
   watchPage,
 } from "./pages.js";
@@ -57,7 +66,8 @@ const MANIFEST = {
     configurationRequired: false,
   },
 };
-const PLAYER_SCRIPT = readFile(new URL("./player.js", import.meta.url));
+// The self-contained browser player, bundled once at startup from src/player.js and src/player/*.js.
+import { PLAYER_SCRIPT } from "./player-assets.js";
 const HLS_SCRIPT = readFile(new URL("../node_modules/hls.js/dist/hls.min.js", import.meta.url));
 
 const FORWARDED_RESPONSE_HEADERS = [
@@ -83,7 +93,8 @@ const CONFIGURABLE_RESPONSE_HEADERS = new Set([
 ]);
 const MARATHON_SOURCE_LIMIT = 3;
 
-function applyCommonHeaders(response) {
+// Only the Stremio add-on protocol (policy `cors`) needs to be readable from other origins.
+function applyCorsHeaders(response) {
   response.setHeader("Access-Control-Allow-Origin", "*");
   response.setHeader("Access-Control-Allow-Headers", "Range, Content-Type");
   response.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
@@ -120,15 +131,79 @@ function isLoopback(address = "") {
   );
 }
 
-async function readForm(request, limit = 32_768) {
-  let body = "";
-  for await (const chunk of request) {
-    body += chunk;
-    if (Buffer.byteLength(body) > limit) {
-      throw new Error("El formulario es demasiado grande.");
-    }
+// Tunnels and reverse proxies connect from loopback; their headers reveal a remote client.
+const FORWARDING_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip",
+  "cf-connecting-ip", "cf-ray", "true-client-ip", "tailscale-funnel-request", "x-ngrok-proxy"];
+
+export function isForwardedRequest(request) {
+  return FORWARDING_HEADERS.some(name => request.headers[name] !== undefined);
+}
+
+function sendDenial(response, deny = {}, loopback = false) {
+  if (deny.html !== undefined) {
+    sendHtml(response, 403, errorPage(403, loopback && deny.loopbackHtml ? deny.loopbackHtml : deny.html));
+  } else if (deny.plain) {
+    sendStremioJson(response, 403, deny.json);
+  } else {
+    sendJson(response, 403, deny.json ?? { error: "Acceso no permitido." });
   }
-  return new URLSearchParams(body);
+}
+
+// The single place where route trust levels (src/route-policy.js) are checked.
+// "transport" runs before anything else; "access" and "after-setup" inside the handler.
+function enforcePolicy(stage, policy, { request, response, roomPort, adminSession, adminToken, progressToken }) {
+  const loopback = isLoopback(request.socket.remoteAddress);
+  if (stage === "transport") {
+    if (policy.cors) applyCorsHeaders(response);
+    if (isForwardedRequest(request)) {
+      sendHtml(response, 403, errorPage(403,
+        `Este puerto no puede publicarse en Internet. Para ver juntos, apunta el túnel al puerto ${roomPort}.`));
+      return false;
+    }
+    if (policy.sameOrigin) {
+      response.removeHeader("Access-Control-Allow-Origin");
+      response.setHeader("Referrer-Policy", "no-referrer");
+      response.setHeader("X-Frame-Options", "DENY");
+      if (!sameOriginRequest(request, policy.sameOrigin === "navigation")) {
+        sendJson(response, 403, { error: "Acceso no permitido." });
+        return false;
+      }
+    }
+    if (!isLocalNetworkAddress(request.socket.remoteAddress)) {
+      sendHtml(response, 403, errorPage(403, "Unilink solo acepta conexiones de la red local."));
+      return false;
+    }
+    return true;
+  }
+  if (policy.afterSetup !== (stage === "after-setup")) return true;
+  const allowed =
+    (policy.access !== "loopback" || loopback) &&
+    (policy.access !== "admin" || adminSession) &&
+    (!policy.token || request.headers["x-unilink-token"] === (policy.token === "admin" ? adminToken : progressToken)) &&
+    // Stream responses are readable from any origin, so a web page must not trigger activation in the
+    // background. A top-level navigation stays allowed: Stremio Web opens the link that way.
+    (policy.crossSite !== "refuse" || !["cross-site", "same-site"].includes(request.headers["sec-fetch-site"]) ||
+      (request.headers["sec-fetch-mode"] === "navigate" && request.headers["sec-fetch-dest"] === "document"));
+  if (!allowed) sendDenial(response, policy.deny, loopback);
+  return allowed;
+}
+
+async function readForm(request, limit = 32_768) {
+  const { form, error } = await readFormBody(request, limit);
+  if (error) throw new Error("El formulario es demasiado grande.");
+  return form;
+}
+
+const ADMIN_COOKIE = "unilink_admin";
+const digest = value => createHash("sha256").update(String(value)).digest();
+const sameSecret = (a, b) => timingSafeEqual(digest(a), digest(b));
+
+function requestCookie(request, name) {
+  for (const part of (request.headers.cookie ?? "").split(";")) {
+    const separator = part.indexOf("=");
+    if (separator > 0 && part.slice(0, separator).trim() === name) return part.slice(separator + 1).trim();
+  }
+  return null;
 }
 
 function requestHeadersForSource(request, source) {
@@ -531,10 +606,88 @@ export function createUnilinkServer({
   fetchImpl = fetch,
   subtitleSync = new SubtitleSync(),
   speechSetup = new SpeechSetup(),
+  rooms = new RoomManager(),
+  roomPort = DEFAULT_ROOM_PORT,
+  startTunnel = startRoomTunnel,
+  roomHost = "127.0.0.1",
+  adminKey = randomBytes(32).toString("base64url"),
 }) {
   const serverInstanceId = randomUUID();
   const adminToken = randomUUID();
+  // The browser keeps a value derived from the admin key, never the key itself.
+  const adminCookie = createHmac("sha256", adminKey).update("unilink-admin-session").digest("base64url");
+  const isAdminSession = request => {
+    const cookie = requestCookie(request, ADMIN_COOKIE);
+    return isLoopback(request.socket.remoteAddress) && cookie !== null && sameSecret(cookie, adminCookie);
+  };
   const progressToken = randomUUID();
+  // Plain invitation kept only in memory so the PC page can show it again until redeemed.
+  let pendingInvitation = null;
+  let tunnel = null;
+  let tunnelUrl = "";
+  let tunnelError = "";
+  let startingRoom = false;
+  function stopTunnel() {
+    tunnel?.stop();
+    tunnel = null;
+    tunnelUrl = "";
+  }
+  rooms.subscribe(event => {
+    if (event.type === "closed") {
+      pendingInvitation = null;
+      stopTunnel();
+    }
+  });
+  const guestStatus = () => {
+    const active = registry.active;
+    const selected = subtitleSelection(active);
+    return {
+      active: Boolean(active),
+      version: active?.version ?? 0,
+      serverInstanceId,
+      subtitleUrl: selected.url,
+      subtitleDelay: active?.playbackSettings?.subtitleDelay ?? 0,
+      subtitleLanguage: selected.subtitle?.language ?? "",
+      subtitleStatus: selected.status,
+      name: active?.unilinkEpisode?.title ?? active?.description ?? active?.title ?? active?.name ?? null,
+      room: { open: rooms.open },
+    };
+  };
+  const roomListener = new RoomListener({
+    rooms,
+    port: roomPort,
+    host: roomHost,
+    handler: createRoomRequestHandler({
+      rooms,
+      registry,
+      serverInstanceId,
+      mainMediaUrl: version => `http://127.0.0.1:${server.address().port}/media?instance=${serverInstanceId}&version=${version}`,
+      proxyHls,
+      proxySubtitle,
+      playerScript: PLAYER_SCRIPT,
+      hlsScript: HLS_SCRIPT,
+      guestPage: () => guestPage({ active: registry.active, serverInstanceId }),
+      guestStatus,
+      errorPage,
+      stremioServerUrl,
+      fetchImpl,
+    }),
+  });
+  const roomStatus = async () => {
+    const config = await configStore.load();
+    const status = rooms.hostStatus();
+    const publicUrl = tunnelUrl || config.roomPublicUrl || "";
+    return {
+      ...status,
+      publicUrl,
+      tunnelError,
+      startingRoom,
+      port: roomPort,
+      listening: roomListener.listening,
+      invitationUrl: status.open && status.invitationPending && pendingInvitation && publicUrl
+        ? `${publicUrl}/sala/${pendingInvitation}` : "",
+    };
+  };
   const liveSubtitleSync = new SubtitleSyncStatus();
   const stremioSync = new StremioSync({ configStore, fetchImpl });
   let requestedBackend = "cpu";
@@ -575,27 +728,18 @@ export function createUnilinkServer({
   const speechStatus = async () => ({ ...await speechSetup.status(), requestedBackend,
     runtime: subtitleSync.backendStatus?.() ?? null });
 
-  const server = createServer(async (request, response) => {
-    applyCommonHeaders(response);
-    const url = new URL(request.url, "http://unilink.local");
-    const pathname = url.pathname;
-    if (["/watch", "/session", "/settings", "/configure", "/api/progress", "/api/subtitle-sync", "/api/subtitle-sync/playback", "/api/speech-setup", "/api/speech-backend"].includes(pathname) || pathname.startsWith("/api/stremio/") || pathname.startsWith("/api/marathon/")) {
-      response.removeHeader("Access-Control-Allow-Origin");
-      response.setHeader("Referrer-Policy", "no-referrer");
-      response.setHeader("X-Frame-Options", "DENY");
-      if (!sameOriginRequest(request, ["/watch", "/session", "/configure"].includes(pathname))) {
-        sendJson(response, 403, { error: "Acceso no permitido." });
-        return;
-      }
-    }
-    if (!isLocalNetworkAddress(request.socket.remoteAddress)) {
-      sendHtml(
-        response,
-        403,
-        errorPage(403, "Unilink solo acepta conexiones de la red local."),
-      );
+  const handleRequest = async (request, response) => {
+    let url;
+    try {
+      url = new URL(request.url, "http://unilink.local");
+    } catch {
+      sendHtml(response, 400, errorPage(400, "Solicitud no válida."));
       return;
     }
+    const pathname = url.pathname;
+    const policy = resolvePolicy(request.method, pathname);
+    const gate = { request, response, roomPort, adminToken, progressToken, adminSession: false };
+    if (!enforcePolicy("transport", policy, gate)) return;
     if (request.method === "OPTIONS") {
       response.writeHead(204);
       response.end();
@@ -603,6 +747,90 @@ export function createUnilinkServer({
     }
 
     try {
+      rooms.syncVersion(registry.active?.version);
+      const adminSession = gate.adminSession = isAdminSession(request);
+      // Admin login: exchanges the one-time key for the session cookie, before the access checks.
+      if (["/configure", "/session"].includes(pathname) && request.method === "GET" &&
+          url.searchParams.has("key") && isLoopback(request.socket.remoteAddress)) {
+        if (!sameSecret(url.searchParams.get("key"), adminKey)) {
+          sendHtml(response, 403, errorPage(403, "La clave de administración no es válida.")); return;
+        }
+        const query = new URLSearchParams(url.searchParams);
+        query.delete("key");
+        response.writeHead(303, {
+          location: `${pathname}${query.size ? `?${query}` : ""}`,
+          "set-cookie": `${ADMIN_COOKIE}=${adminCookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`,
+          "cache-control": "no-store",
+        });
+        response.end();
+        return;
+      }
+      if (!enforcePolicy("access", policy, gate)) return;
+      if (pathname === "/api/room") {
+        if (request.method === "GET") { sendJson(response, 200, await roomStatus()); return; }
+        if (request.method !== "POST") { sendJson(response, 405, { error: "Método no permitido." }); return; }
+        const { body, error } = await readJsonBody(request, 1024);
+        if (error || !body || typeof body !== "object") { sendJson(response, 400, { error: "Solicitud no válida." }); return; }
+        if (startingRoom) { sendJson(response, 409, { error: "Ya se está preparando la sala." }); return; }
+        try {
+          if (body.action === "create" || body.action === "publish") {
+            if (!registry.active) throw new Error("Prepara una película o episodio antes de crear la sala.");
+            startingRoom = true;
+            tunnelError = "";
+            try {
+              if (body.action === "create") {
+                await configStore.save({ roomPublicUrl: normalizeRoomPublicUrl(body.publicUrl) });
+              }
+              rooms.close("replaced");
+              await roomListener.stop();
+              const address = await roomListener.start();
+              if (cleanup) throw new Error("Unilink se está cerrando.");
+              if (body.action === "publish") {
+                tunnel = startTunnel(address.port, message => {
+                  tunnelError = message;
+                  rooms.close("disconnected");
+                });
+                tunnelUrl = await tunnel.ready;
+              }
+              const active = registry.active;
+              if (!active) throw new Error("Prepara una película o episodio antes de crear la sala.");
+              const created = rooms.create({ version: active.version,
+                name: active.unilinkEpisode?.title ?? active.description ?? active.title ?? active.name ?? null });
+              pendingInvitation = created.invitation;
+            } catch (error) {
+              if (!rooms.open) {
+                stopTunnel();
+                await roomListener.stop();
+              }
+              throw error;
+            } finally {
+              startingRoom = false;
+            }
+          } else if (body.action === "rotate") {
+            pendingInvitation = rooms.rotateInvitation().invitation;
+          } else if (body.action === "revoke") {
+            rooms.revoke();
+            pendingInvitation = null;
+          } else if (body.action === "close") {
+            rooms.close("closed");
+            await roomListener.stop();
+          } else {
+            throw new Error("Acción no válida.");
+          }
+        } catch (actionError) {
+          sendJson(response, 409, { error: actionError.message, ...await roomStatus() }); return;
+        }
+        sendJson(response, 200, await roomStatus());
+        return;
+      }
+      if (pathname.startsWith("/api/room/")) {
+        // LAN players act as the host participant, consistent with Unilink's LAN trust model.
+        if (!rooms.open) { sendJson(response, 410, { error: "No hay ninguna sala abierta.", state: "closed" }); return; }
+        if (await handleRoomRequest({ request, response, url, role: "host", rooms, registry,
+          path: pathname.slice("/api/room/".length) })) return;
+        sendJson(response, 404, { error: "Ruta no encontrada." });
+        return;
+      }
       if (["/configure", "/api/speech-backend", "/api/speech-setup", "/api/subtitle-sync"].includes(pathname)) {
         await initializeBackend();
       }
@@ -620,20 +848,15 @@ export function createUnilinkServer({
       }
       if (await handleStremioRequest({ request, response, pathname: url.pathname,
         sync: stremioSync, registry, serverInstanceId, adminToken, progressToken,
-        loopback: isLoopback(request.socket.remoteAddress) })) return;
+        loopback: isLoopback(request.socket.remoteAddress), adminSession })) return;
       if (sessionForm && !currentSession()) { rejectStale(); return; }
+      // Routes whose check has always followed backend start-up or form parsing (policy afterSetup).
+      if (!enforcePolicy("after-setup", policy, gate)) return;
       if (pathname === "/api/speech-backend") {
-        if (!isLoopback(request.socket.remoteAddress) || request.headers["x-unilink-token"] !== adminToken) {
-          sendJson(response, 403, { error: "El motor solo se puede cambiar desde la configuración del PC." }); return;
-        }
         if (request.method !== "POST") { sendJson(response, 405, { error: "Método no permitido." }); return; }
-        let raw = "";
-        for await (const chunk of request) {
-          raw += chunk;
-          if (Buffer.byteLength(raw) > 1024) { sendJson(response, 413, { error: "Solicitud demasiado grande." }); return; }
-        }
-        let body;
-        try { body = JSON.parse(raw); } catch { sendJson(response, 400, { error: "Solicitud no válida." }); return; }
+        const { body, error } = await readJsonBody(request, 1024);
+        if (error === 413) { sendJson(response, 413, { error: "Solicitud demasiado grande." }); return; }
+        if (error) { sendJson(response, 400, { error: "Solicitud no válida." }); return; }
         if (!SPEECH_BACKENDS.includes(body?.backend)) { sendJson(response, 400, { error: "Motor no válido." }); return; }
         await queueSpeech(async () => {
           if (speechSetup.task) throw new Error("Espera a que termine la instalación antes de cambiar el motor.");
@@ -655,10 +878,6 @@ export function createUnilinkServer({
         sendJson(response, 200, await speechStatus()); return;
       }
       if (pathname === "/api/speech-setup") {
-        if (!isLoopback(request.socket.remoteAddress) || request.headers["x-unilink-token"] !== adminToken) {
-          sendJson(response, 403, { error: "La instalación solo está disponible desde la configuración del PC." });
-          return;
-        }
         if (request.method === "GET") {
           await speechQueue;
           sendJson(response, 200, await speechStatus());
@@ -674,17 +893,9 @@ export function createUnilinkServer({
         return;
       }
       if (pathname === "/api/subtitle-sync/playback") {
-        if (request.headers["x-unilink-token"] !== progressToken) {
-          sendJson(response, 403, { state: "error" }); return;
-        }
         if (request.method !== "POST") { sendJson(response, 405, { state: "error" }); return; }
-        let raw = "";
-        for await (const chunk of request) {
-          raw += chunk;
-          if (Buffer.byteLength(raw) > 2048) { sendJson(response, 413, { state: "error" }); return; }
-        }
-        let body;
-        try { body = JSON.parse(raw); } catch { sendJson(response, 400, { state: "error" }); return; }
+        const { body, error } = await readJsonBody(request, 2048);
+        if (error) { sendJson(response, error, { state: "error" }); return; }
         if (!body || typeof body.clientId !== "string" || !body.clientId.length || body.clientId.length > 100 ||
             !Number.isSafeInteger(body.sequence) || body.sequence < 0 || typeof body.enabled !== "boolean" ||
             !["off", "waiting", "working", "ready", "insufficient", "busy", "unavailable", "stale", "error"].includes(body.state) ||
@@ -702,10 +913,6 @@ export function createUnilinkServer({
         return;
       }
       if (pathname === "/api/subtitle-sync") {
-        if (request.headers["x-unilink-token"] !== progressToken) {
-          sendJson(response, 403, { state: "error" });
-          return;
-        }
         const jobId = url.searchParams.get("job");
         if (request.method === "GET") {
           sendJson(response, 200, jobId ? subtitleSync.get(jobId) : { available: !speechSetup.task && await subtitleSync.available() });
@@ -716,13 +923,8 @@ export function createUnilinkServer({
           return;
         }
         if (request.method !== "POST") { sendJson(response, 405, { state: "error" }); return; }
-        let raw = "";
-        for await (const chunk of request) {
-          raw += chunk;
-          if (Buffer.byteLength(raw) > 2048) { sendJson(response, 413, { state: "error" }); return; }
-        }
-        let body;
-        try { body = JSON.parse(raw); } catch { sendJson(response, 400, { state: "error" }); return; }
+        const { body, error } = await readJsonBody(request, 2048);
+        if (error) { sendJson(response, error, { state: "error" }); return; }
         if (!body || !Number.isFinite(body.time) || !Number.isFinite(body.duration) || body.duration < 30 ||
             body.duration > 28800 || body.time < 0 || body.time >= body.duration ||
               !Number.isInteger(body.audioIndex) || body.audioIndex < 0 || body.audioIndex > 15 ||
@@ -816,14 +1018,6 @@ export function createUnilinkServer({
       }
 
       if (url.pathname === "/configure" && request.method === "GET") {
-        if (!isLoopback(request.socket.remoteAddress)) {
-          sendHtml(
-            response,
-            403,
-            errorPage(403, "La configuración solo está disponible en el PC."),
-          );
-          return;
-        }
         const config = await configStore.load();
         sendHtml(
           response,
@@ -840,14 +1034,6 @@ export function createUnilinkServer({
       }
 
       if (url.pathname === "/configure" && request.method === "POST") {
-        if (!isLoopback(request.socket.remoteAddress)) {
-          sendHtml(
-            response,
-            403,
-            errorPage(403, "La configuración solo está disponible en el PC."),
-          );
-          return;
-        }
         const form = await readForm(request);
         const rawUrl = form.get("torrentioManifestUrl");
         let normalized;
@@ -933,14 +1119,6 @@ export function createUnilinkServer({
 
       const activationMatch = url.pathname.match(/^\/activate\/([^/]+)$/);
       if (activationMatch && request.method === "GET") {
-        if (!isLoopback(request.socket.remoteAddress)) {
-          sendHtml(
-            response,
-            403,
-            errorPage(403, "La activación debe iniciarse desde Stremio en el PC."),
-          );
-          return;
-        }
         const config = await configStore.load();
         registry.setPlaybackDefaults(config.playbackSettings);
         registry.setMarathonSettings(config.marathonSettings);
@@ -960,25 +1138,14 @@ export function createUnilinkServer({
       }
 
       if (pathname === "/session" && request.method === "GET") {
-        if (!isLoopback(request.socket.remoteAddress)) {
-          sendJson(response, 403, { error: "La sesión solo está disponible en el PC." }); return;
-        }
         if (!registry.active) { response.writeHead(303, { location: "/watch" }); response.end(); return; }
         const active = registry.active;
         sendHtml(response, 200, activationPage({ watchUrl, active, serverInstanceId,
-          preparing: Boolean(active.preparing), subtitleWarning: active.subtitleWarning ?? "" }));
+          roomToken: adminSession ? adminToken : "", roomPort, preparing: Boolean(active.preparing), subtitleWarning: active.subtitleWarning ?? "" }));
         return;
       }
 
       if (url.pathname === "/settings" && request.method === "POST") {
-        if (!isLoopback(request.socket.remoteAddress)) {
-          sendHtml(
-            response,
-            403,
-            errorPage(403, "Los ajustes solo están disponibles en el PC."),
-          );
-          return;
-        }
         const form = sessionForm;
         const active = registry.setPlaybackSettings({
           subtitleLanguage: form.get("subtitleLanguage"),
@@ -999,7 +1166,7 @@ export function createUnilinkServer({
           sendHtml(
             response,
             200,
-            activationPage({ watchUrl, active, serverInstanceId, preparing: Boolean(active.preparing), subtitleWarning: active.subtitleWarning ?? "", settingsSaved: true }),
+            activationPage({ watchUrl, active, serverInstanceId, roomToken: adminSession ? adminToken : "", roomPort, preparing: Boolean(active.preparing), subtitleWarning: active.subtitleWarning ?? "", settingsSaved: true }),
           );
         }
         return;
@@ -1014,6 +1181,7 @@ export function createUnilinkServer({
             serverInstanceId,
             progressToken,
             marathon: registry.marathonStatus(),
+            roomOpen: rooms.open,
           }),
         );
         return;
@@ -1023,7 +1191,7 @@ export function createUnilinkServer({
         sendJson(
           response,
           200,
-          playerStatus(registry, serverInstanceId, watchUrl, liveSubtitleSync),
+          { ...playerStatus(registry, serverInstanceId, watchUrl, liveSubtitleSync), room: { open: rooms.open } },
         );
         return;
       }
@@ -1172,10 +1340,18 @@ export function createUnilinkServer({
         response.destroy(error);
       }
     }
+  };
+  const server = createServer((request, response) => {
+    // Nothing a request does may reject unhandled and take the whole process down.
+    handleRequest(request, response).catch(error => {
+      if (!response.headersSent) sendHtml(response, 500, errorPage(500, error.message));
+      else response.destroy(error);
+    });
   });
   let cleanup;
   const closeResources = () => {
     if (!cleanup) cleanup = Promise.all([
+      Promise.resolve().then(() => { stopTunnel(); rooms.close("shutdown"); return roomListener.dispose(); }),
       Promise.resolve().then(() => subtitleSync.close()),
       Promise.resolve().then(() => speechSetup.close()),
     ]).catch(error => { cleanup = null; throw error; });
@@ -1183,14 +1359,22 @@ export function createUnilinkServer({
   };
   // Preserve cleanup for ordinary HTTP server users, while shutdown callers can await it.
   server.once("close", () => { closeResources().catch(() => {}); });
+  server.rooms = rooms;
+  server.roomListener = roomListener;
+  server.adminKey = adminKey;
   let shutdown;
   server.shutdown = () => {
     if (!shutdown) shutdown = Promise.all([
       closeResources(),
-      new Promise((resolveClose, rejectClose) => server.close(error => {
-        if (error && error.code !== "ERR_SERVER_NOT_RUNNING") rejectClose(error);
-        else resolveClose();
-      })),
+      new Promise((resolveClose, rejectClose) => {
+        server.close(error => {
+          if (error && error.code !== "ERR_SERVER_NOT_RUNNING") rejectClose(error);
+          else resolveClose();
+        });
+        // Open media streams and event streams would otherwise keep the server alive forever.
+        server.closeIdleConnections();
+        setTimeout(() => server.closeAllConnections(), 2_000).unref();
+      }),
     ]).catch(error => { shutdown = null; throw error; });
     return shutdown;
   };

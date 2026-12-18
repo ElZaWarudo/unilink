@@ -167,3 +167,30 @@ test("unsupported content and disconnected accounts do not claim pending cloud p
   assert.deepEqual(await sync.report(active, { time: 1, duration: 60 }), { state: "disconnected" });
   assert.equal(sync.pendingReport, undefined);
 });
+
+test("an unreadable config reports an error and never rejects a queued progress update", async () => {
+  const unhandled = [];
+  const onUnhandled = error => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let loads = 0, releasePut;
+    const configStore = {
+      load: async () => { if (++loads > 2) throw new Error("EACCES config.json"); return { stremioAuthKey: "test-session" }; },
+      save: async () => {},
+    };
+    const sync = new StremioSync({ configStore, fetchImpl: async url => {
+      if (url.endsWith("datastoreGet")) return Response.json({ result: [{ _id: "tt123", state: {} }] });
+      await new Promise(resolve => { releasePut = resolve; });
+      return Response.json({ result: { success: true } });
+    } });
+    const initial = sync.report(active, { time: 10, duration: 1800 });
+    while (!releasePut) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await sync.report(active, { time: 12, duration: 1800 }), { state: "error" });
+    sync.pendingReport = { active, progress: { time: 14, duration: 1800 }, isCurrent: () => true };
+    releasePut();
+    assert.deepEqual(await initial, { state: "synced" });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, []);
+    assert.equal(sync.state, "error");
+  } finally { process.off("unhandledRejection", onUnhandled); }
+});

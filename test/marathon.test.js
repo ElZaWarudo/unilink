@@ -118,3 +118,21 @@ test("prioriza fuentes parecidas a la elegida en el episodio actual", () => {
   assert.equal(ranked[1].url, "https://example.com/webrip.mkv");
   assert.equal(ranked[2].url, "https://example.com/4k.mkv");
 });
+
+test("reconoce DD5.1 y no confunde EAC3 ni E-AC3 con AC3", () => {
+  const pick = (current, candidates) => rankMarathonStreams({ description: current }, candidates)[0].url;
+  assert.equal(pick("DD5.1", [
+    { description: "AAC", url: "aac" },
+    { description: "AC3", url: "ac3" },
+  ]), "ac3");
+  for (const variant of ["EAC3", "E-AC3", "DDP5.1"]) {
+    assert.equal(pick("AC3", [
+      { description: variant, url: "eac3" },
+      { description: "AC3 HEVC", url: "ac3" },
+    ]), "ac3", variant);
+    assert.equal(pick(variant, [
+      { description: "AC3", url: "ac3" },
+      { description: "EAC3", url: "eac3" },
+    ]), "eac3", variant);
+  }
+});
